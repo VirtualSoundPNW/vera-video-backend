@@ -22,7 +22,7 @@
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12",
-    "wrangler": "^4.113.0"
+    "wrangler": "^4.169.0"
   },
   "overrides": {
     "sharp@<0.35.5": "^0.35.5",
