@@ -43,7 +43,10 @@ async function batched(db: D1Database, statements: D1PreparedStatement[]): Promi
 const SOURCE_COLUMNS = `id, kind, value, label, enabled, page_token, last_crawled_at`;
 
 /**
- * Least-recently-crawled enabled source; NULLs (never crawled) sort first.
+ * Least-recently-crawled enabled source; NULLs (never crawled) sort first,
+ * which is SQLite's own ascending order. Written as a plain `ORDER BY
+ * last_crawled_at` (no `IS NOT NULL` expression) so idx_sources_kind_rotation
+ * returns rows already in order instead of every source being read and sorted.
  * Optionally restricted to one kind, so the crawler can budget cheap
  * channel_uploads sources separately from expensive searches. `excludeIds`
  * skips sources already crawled in the current run, so a small pool can't
@@ -69,7 +72,7 @@ export async function pickSource(
       `SELECT ${SOURCE_COLUMNS}
          FROM sources
         WHERE ${conditions.join(" AND ")}
-        ORDER BY last_crawled_at IS NOT NULL, last_crawled_at ASC
+        ORDER BY last_crawled_at ASC
         LIMIT 1`
     )
     .bind(...params)
@@ -84,7 +87,7 @@ export async function pickDueSearchSource(db: D1Database, cutoff: string): Promi
          FROM sources
         WHERE enabled = 1 AND kind = 'search'
           AND (last_crawled_at IS NULL OR last_crawled_at < ?)
-        ORDER BY last_crawled_at IS NOT NULL, last_crawled_at ASC
+        ORDER BY last_crawled_at ASC
         LIMIT 1`
     )
     .bind(cutoff)
@@ -227,14 +230,42 @@ export interface UpsertVideo {
 }
 
 /**
+ * The columns a client sees, plus status. If none of them differ from the
+ * stored row, the client has nothing new to download.
+ */
+const CONTENT_CHANGED = `
+  videos.title            IS NOT excluded.title
+  OR videos.description      IS NOT excluded.description
+  OR videos.channel_title    IS NOT excluded.channel_title
+  OR videos.published_at     IS NOT excluded.published_at
+  OR videos.duration_seconds IS NOT excluded.duration_seconds
+  OR videos.thumbnail_url    IS NOT excluded.thumbnail_url
+  OR videos.tags             IS NOT excluded.tags
+  OR videos.status           IS NOT excluded.status`;
+
+/**
  * Insert or update videos.
  *
  * `updated_at` only moves when user-visible content actually changes, because
  * it is the delta-sync cursor: bumping it on every crawl would make every
- * client re-download the whole catalog after each run. `last_seen` always moves
- * and is deliberately excluded from that comparison.
+ * client re-download the whole catalog after each run.
+ *
+ * An existing row whose content, status and score are all unchanged is not
+ * written at all unless `markChecked` is set. D1 bills every row and index
+ * entry written, and most of what discovery fetches is videos it already has
+ * (a channel's newest uploads, a search's same top results). Rewriting them
+ * just to move `last_seen`/`checked_at` was ~16K row writes a day, almost all
+ * of the database's steady write load. So for discovery, `last_seen` means
+ * "last crawl that changed the row". Refresh passes `markChecked: true`. It
+ * must always advance `checked_at`, or stalestVideoIds would return the same
+ * batch forever.
  */
-export async function upsertVideos(db: D1Database, videos: UpsertVideo[], at: string): Promise<void> {
+export async function upsertVideos(
+  db: D1Database,
+  videos: UpsertVideo[],
+  at: string,
+  { markChecked = false }: { markChecked?: boolean } = {}
+): Promise<void> {
   if (videos.length === 0) return;
   // Prepared once and bound per row, rather than re-preparing this SQL for each video.
   const upsert = db.prepare(
@@ -255,19 +286,10 @@ export async function upsertVideos(db: D1Database, videos: UpsertVideo[], at: st
            status           = excluded.status,
            last_seen        = excluded.last_seen,
            checked_at       = excluded.checked_at,
-           updated_at       = CASE
-             WHEN videos.title            IS NOT excluded.title
-               OR videos.description      IS NOT excluded.description
-               OR videos.channel_title    IS NOT excluded.channel_title
-               OR videos.published_at     IS NOT excluded.published_at
-               OR videos.duration_seconds IS NOT excluded.duration_seconds
-               OR videos.thumbnail_url    IS NOT excluded.thumbnail_url
-               OR videos.tags             IS NOT excluded.tags
-               OR videos.status           IS NOT excluded.status
-             THEN excluded.updated_at
-             ELSE videos.updated_at
-           END`
+           updated_at       = CASE WHEN ${CONTENT_CHANGED} THEN excluded.updated_at ELSE videos.updated_at END
+         WHERE ? = 1 OR videos.score IS NOT excluded.score OR ${CONTENT_CHANGED}`
   );
+  const touchAll = markChecked ? 1 : 0;
   const statements = videos.map((v) =>
     upsert.bind(
       v.videoId,
@@ -284,19 +306,29 @@ export async function upsertVideos(db: D1Database, videos: UpsertVideo[], at: st
       at,
       at,
       at,
-      at
+      at,
+      touchAll
     )
   );
   await batched(db, statements);
 }
 
-/** Active videos not checked recently; NULL checked_at (never checked) first. */
+/**
+ * Active videos not checked recently; NULL checked_at (never checked) first,
+ * which is SQLite's own ascending order. This reads `limit` entries of the
+ * partial index idx_videos_active_checked. The old `ORDER BY checked_at IS NOT
+ * NULL, …` form couldn't use an index, so every refresh read and sorted the
+ * whole active catalog: ~12K rows a run, the largest read in the system.
+ * INDEXED BY because left alone the planner picks idx_videos_status_published
+ * and sorts (checked on a seeded copy); it also makes a dropped index an
+ * error rather than a silent full scan.
+ */
 export async function stalestVideoIds(db: D1Database, limit: number): Promise<string[]> {
   const { results } = await db
     .prepare(
-      `SELECT video_id FROM videos
+      `SELECT video_id FROM videos INDEXED BY idx_videos_active_checked
         WHERE status = 'active'
-        ORDER BY checked_at IS NOT NULL, checked_at ASC
+        ORDER BY checked_at ASC
         LIMIT ?`
     )
     .bind(limit)
