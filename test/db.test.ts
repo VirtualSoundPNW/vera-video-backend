@@ -385,3 +385,63 @@ describe("status page queries", () => {
     expect(usage[0]).toMatchObject({ path: "/catalog", hits: 2 });
   });
 });
+
+describe("catalogSince paging", () => {
+  beforeEach(reset);
+
+  // A crawl writes its whole batch with one timestamp. Cutting a page inside
+  // such a group, then resuming from `updated_at > cursor`, would skip the
+  // rest of the group forever.
+  it("never splits rows that share an updated_at across pages", async () => {
+    await db.upsertVideos(env.DB, [video("a"), video("b"), video("c")], "2026-07-01T00:00:00.000Z");
+    await db.upsertVideos(env.DB, [video("d")], "2026-07-02T00:00:00.000Z");
+
+    const first = await db.catalogSince(env.DB, "2026-06-01T00:00:00.000Z", 2);
+    expect(first.videos.map((v) => v.videoId)).toEqual(["a", "b", "c"]);
+    expect(first.cursor).toBe("2026-07-01T00:00:00.000Z");
+    expect(first.hasMore).toBe(true);
+
+    const second = await db.catalogSince(env.DB, first.cursor, 2);
+    expect(second.videos.map((v) => v.videoId)).toEqual(["d"]);
+    expect(second.hasMore).toBe(false);
+  });
+
+  it("returns the given since as the cursor when nothing changed", async () => {
+    const page = await db.catalogSince(env.DB, "2026-06-01T00:00:00.000Z");
+    expect(page).toEqual({ videos: [], cursor: "2026-06-01T00:00:00.000Z", hasMore: false });
+  });
+});
+
+describe("upsertVideos — publish time", () => {
+  beforeEach(reset);
+
+  // A premiere or stream changes publishedAt when it goes live; clients sort by it.
+  it("advances updated_at when published_at changes", async () => {
+    await db.upsertVideos(env.DB, [video("p")], "2026-07-01T00:00:00Z");
+    await db.upsertVideos(env.DB, [video("p", { publishedAt: "2026-06-15T00:00:00Z" })], "2026-07-02T00:00:00Z");
+    expect((await readVideo("p")).updated_at).toBe("2026-07-02T00:00:00Z");
+  });
+});
+
+describe("pickSource exclusions", () => {
+  beforeEach(reset);
+
+  it("skips sources already crawled in this run", async () => {
+    await env.DB.prepare("INSERT INTO sources (kind, value) VALUES ('channel_uploads', 'UCone'), ('channel_uploads', 'UCtwo')").run();
+    const first = await db.pickSource(env.DB, "channel_uploads");
+    const second = await db.pickSource(env.DB, "channel_uploads", [first!.id]);
+    expect(second!.value).not.toBe(first!.value);
+    expect(await db.pickSource(env.DB, "channel_uploads", [first!.id, second!.id])).toBeNull();
+  });
+});
+
+describe("status page queries — catalog additions", () => {
+  beforeEach(reset);
+
+  it("leaves filter-rejected candidates out of 'videos added'", async () => {
+    const now = new Date().toISOString();
+    await db.upsertVideos(env.DB, [video("kept"), video("junk", { status: "rejected" })], now);
+    const rows = await db.videosAddedByDay(env.DB, 30);
+    expect(rows.reduce((sum, r) => sum + r.count, 0)).toBe(1);
+  });
+});

@@ -17,6 +17,8 @@ interface StubVideo {
   duration?: string;
   privacyStatus?: string;
   embeddable?: boolean;
+  ageRestricted?: boolean;
+  regionRestriction?: { allowed?: string[]; blocked?: string[] };
 }
 
 /** Build a videos.list item as the API would return it. */
@@ -32,7 +34,11 @@ function videoItem(v: StubVideo) {
       thumbnails: { high: { url: `https://i.ytimg.com/${v.id}.jpg` } },
       tags: [],
     },
-    contentDetails: { duration: v.duration ?? "PT3M0S" },
+    contentDetails: {
+      duration: v.duration ?? "PT3M0S",
+      ...(v.ageRestricted ? { contentRating: { ytRating: "ytAgeRestricted" } } : {}),
+      ...(v.regionRestriction ? { regionRestriction: v.regionRestriction } : {}),
+    },
     status: {
       privacyStatus: v.privacyStatus ?? "public",
       embeddable: v.embeddable ?? true,
@@ -45,6 +51,12 @@ interface StubOptions {
   nextPageToken?: string | null;
   videos?: StubVideo[];
   failSearch?: boolean;
+  /** Fail one endpoint with Google's JSON error envelope, e.g. 400 invalidPageToken. */
+  fail?: { path: "search" | "playlistItems"; status: number; reason: string };
+}
+
+function googleError(status: number, reason: string) {
+  return Response.json({ error: { code: status, message: reason, errors: [{ reason }] } }, { status });
 }
 
 const calls: string[] = [];
@@ -55,6 +67,9 @@ function stubYouTube(opts: StubOptions) {
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       calls.push(url.pathname);
+      if (opts.fail && url.pathname.endsWith(`/${opts.fail.path}`)) {
+        return googleError(opts.fail.status, opts.fail.reason);
+      }
 
       if (url.pathname.endsWith("/search")) {
         if (opts.failSearch) return new Response("quota exceeded", { status: 403 });
@@ -266,17 +281,26 @@ describe("runDiscovery — spends up to the quota target in one run", () => {
   });
 
   it("stops at the per-invocation source cap even if the target isn't met", async () => {
-    await seedChannelSource("UCaaaaaaaaaaaaaaaaaaaaaa");
+    for (const c of "abcde") await seedChannelSource(`UC${c.repeat(22)}`);
     stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "The Vera Project" }] });
 
-    // A single cheap source, revisited repeatedly, would burn quota forever
-    // trying to reach the (much higher) default target — the safety cap
-    // must cut it off well before that.
+    // Cheap sources alone would take dozens of visits to reach the (much
+    // higher) default target — the safety cap must cut the run off first.
     const result = await runDiscovery(env);
 
     expect(result.apiUnits).toBe(8); // 4 sources (the cap) x 2 units
     const log = await env.DB.prepare("SELECT COUNT(*) AS n FROM crawl_log").first<{ n: number }>();
     expect(log!.n).toBe(4);
+  });
+
+  it("never crawls the same source twice in one run", async () => {
+    await seedChannelSource("UCaaaaaaaaaaaaaaaaaaaaaa");
+    stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "The Vera Project" }] });
+
+    const result = await runDiscovery(env);
+
+    expect(result.apiUnits).toBe(2);
+    expect(calls.filter((c) => c.endsWith("/playlistItems")).length).toBe(1);
   });
 });
 
@@ -329,6 +353,7 @@ describe("runDiscovery — search cadence", () => {
     await env.DB.prepare("UPDATE sources SET last_crawled_at = '2020-01-01T00:00:00Z' WHERE id = ?").bind(source!.id).run();
     await seedChannelSource("UCaaaaaaaaaaaaaaaaaaaaaa");
     await seedChannelSource("UCbbbbbbbbbbbbbbbbbbbbbb");
+    await seedChannelSource("UCcccccccccccccccccccccc");
     stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "The Vera Project" }] });
 
     const result = await runDiscovery({ ...env, DISCOVERY_QUOTA_TARGET: "110" } as unknown as Env);
@@ -554,8 +579,182 @@ describe("runRefresh", () => {
 });
 
 describe("jobForCron", () => {
-  it("routes the :45 hourly schedule to refresh and everything else to discovery", () => {
+  it("routes the :00 hourly schedule to discovery and :45 to refresh", () => {
     expect(jobForCron("45 * * * *")).toBe("refresh");
     expect(jobForCron("0 * * * *")).toBe("discovery");
+  });
+
+  // A silent default would turn refresh into a second discovery if its
+  // schedule were changed in wrangler.jsonc alone.
+  it("throws for a cron expression it doesn't know", () => {
+    expect(() => jobForCron("45 3 * * *")).toThrow(/no job is mapped/);
+  });
+});
+
+describe("runDiscovery — playability", () => {
+  it("stores a relevant but non-embeddable video as removed, never active", async () => {
+    await seedSearchSource();
+    stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "The Vera Project", embeddable: false }] });
+
+    const result = await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT status FROM videos WHERE video_id = 'v1'").first<any>();
+    expect(row.status).toBe("removed");
+    expect(result).toMatchObject({ kept: 0, removed: 1 });
+  });
+
+  // Previously every channel revisit flipped such a video back to active,
+  // and every flip made clients download it again.
+  it("does not revive a video refresh already removed as unplayable", async () => {
+    await seedSearchSource();
+    stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "The Vera Project", privacyStatus: "private" }] });
+    await env.DB.prepare(
+      // Same metadata the stub returns, so only a status flip could move updated_at.
+      `INSERT INTO videos (video_id, title, description, channel_id, channel_title, published_at,
+         duration_seconds, thumbnail_url, tags, score, status, first_seen, last_seen, updated_at)
+       VALUES ('v1', 'The Vera Project', '', 'UCsomechannel', 'Some Channel', '2026-05-01T00:00:00Z',
+         180, 'https://i.ytimg.com/v1.jpg', '[]', 5,
+         'removed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`
+    ).run();
+
+    await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT status, updated_at FROM videos WHERE video_id = 'v1'").first<any>();
+    expect(row.status).toBe("removed");
+    expect(row.updated_at).toBe("2026-01-02T00:00:00.000Z");
+  });
+
+  it("stores an age-restricted video as removed", async () => {
+    await seedSearchSource();
+    stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "The Vera Project", ageRestricted: true }] });
+
+    await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT status FROM videos WHERE video_id = 'v1'").first<any>();
+    expect(row.status).toBe("removed");
+  });
+
+  it("still rejects an off-topic unplayable video rather than calling it removed", async () => {
+    await seedSearchSource();
+    stubYouTube({ searchIds: ["v1"], videos: [{ id: "v1", title: "Vera Rubin Observatory", embeddable: false }] });
+
+    await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT status FROM videos WHERE video_id = 'v1'").first<any>();
+    expect(row.status).toBe("rejected");
+  });
+});
+
+describe("runDiscovery — source failures", () => {
+  async function seedChannelSource(value = "UCaaaaaaaaaaaaaaaaaaaaaa") {
+    await env.DB.prepare("INSERT INTO sources (kind, value, label) VALUES ('channel_uploads', ?, 'test')").bind(value).run();
+    return env.DB.prepare("SELECT id FROM sources WHERE value = ?").bind(value).first<{ id: number }>();
+  }
+
+  it("starts a source over from page 1 when its saved page token is rejected", async () => {
+    const source = await seedSearchSource();
+    await env.DB.prepare("UPDATE sources SET page_token = 'EXPIRED' WHERE id = ?").bind(source!.id).run();
+    stubYouTube({ fail: { path: "search", status: 400, reason: "invalidPageToken" } });
+
+    await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT page_token, consecutive_failures, enabled FROM sources WHERE id = ?")
+      .bind(source!.id)
+      .first<any>();
+    expect(row).toEqual({ page_token: null, consecutive_failures: 0, enabled: 1 });
+  });
+
+  it("disables a source after repeated client errors, and logs each one", async () => {
+    const source = await seedChannelSource();
+    await env.DB.prepare("UPDATE sources SET consecutive_failures = 9 WHERE id = ?").bind(source!.id).run();
+    stubYouTube({ fail: { path: "playlistItems", status: 404, reason: "playlistNotFound" } });
+
+    const result = await runDiscovery(env);
+
+    expect(result.error).toMatch(/404/);
+    const row = await env.DB.prepare("SELECT consecutive_failures, enabled FROM sources WHERE id = ?")
+      .bind(source!.id)
+      .first<any>();
+    expect(row).toEqual({ consecutive_failures: 10, enabled: 0 });
+  });
+
+  it("does not count server errors against the source", async () => {
+    const source = await seedChannelSource();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503 })));
+
+    await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT consecutive_failures, enabled FROM sources WHERE id = ?")
+      .bind(source!.id)
+      .first<any>();
+    expect(row).toEqual({ consecutive_failures: 0, enabled: 1 });
+  });
+
+  it("resets the failure streak after a success", async () => {
+    const source = await seedChannelSource();
+    await env.DB.prepare("UPDATE sources SET consecutive_failures = 5 WHERE id = ?").bind(source!.id).run();
+    stubYouTube({ searchIds: [] });
+
+    await runDiscovery(env);
+
+    const row = await env.DB.prepare("SELECT consecutive_failures FROM sources WHERE id = ?").bind(source!.id).first<any>();
+    expect(row.consecutive_failures).toBe(0);
+  });
+
+  it("ends the run once YouTube reports the daily quota exhausted", async () => {
+    await seedChannelSource("UCaaaaaaaaaaaaaaaaaaaaaa");
+    await seedChannelSource("UCbbbbbbbbbbbbbbbbbbbbbb");
+    await seedChannelSource("UCcccccccccccccccccccccc");
+    stubYouTube({ fail: { path: "playlistItems", status: 403, reason: "quotaExceeded" } });
+
+    await runDiscovery(env);
+
+    expect(calls.filter((c) => c.endsWith("/playlistItems")).length).toBe(1);
+    const rows = await env.DB.prepare("SELECT consecutive_failures FROM sources").all<any>();
+    expect(rows.results.every((r: any) => r.consecutive_failures === 0)).toBe(true);
+  });
+
+  it("sends the API key in a header, never in the URL", async () => {
+    await seedSearchSource();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ items: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await runDiscovery(env);
+
+    const [input, init] = fetchMock.mock.calls[0]!;
+    expect(new URL(String(input)).searchParams.has("key")).toBe(false);
+    expect(new Headers(init?.headers).get("X-Goog-Api-Key")).toBe(env.YOUTUBE_API_KEY);
+  });
+});
+
+describe("runRefresh — bookkeeping", () => {
+  it("counts every re-checked id, including ones YouTube no longer returns", async () => {
+    for (const id of ["a", "b", "c"]) {
+      await env.DB.prepare(
+        `INSERT INTO videos (video_id, title, channel_id, published_at, status, first_seen, last_seen, updated_at)
+         VALUES (?, 'The Vera Project set', 'UCvera', '2026-01-01T00:00:00Z', 'active',
+           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+      )
+        .bind(id)
+        .run();
+    }
+    stubYouTube({ videos: [{ id: "a", title: "The Vera Project set" }] });
+
+    const result = await runRefresh(env);
+
+    expect(result.fetched).toBe(3);
+    expect(result.removed).toBe(2);
+  });
+
+  it("prunes crawl history older than the retention window", async () => {
+    await env.DB.prepare("INSERT INTO crawl_log (kind, started_at) VALUES ('discovery', '2020-01-01T00:00:00Z')").run();
+    stubYouTube({ videos: [] });
+
+    await runRefresh(env);
+
+    const old = await env.DB.prepare("SELECT COUNT(*) AS n FROM crawl_log WHERE started_at < '2021-01-01'").first<any>();
+    expect(old.n).toBe(0);
+    const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM crawl_log").first<any>();
+    expect(recent.n).toBe(1); // this run's own row
   });
 });

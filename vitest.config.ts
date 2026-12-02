@@ -10,7 +10,10 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
-        bindings: { TEST_MIGRATIONS: migrations },
+        // STATUS_PAGE_KEY is pinned here rather than read from .dev.vars:
+        // CI copies .dev.vars.example (empty key), and an empty key now
+        // correctly locks /status, which would fail the tests that need it.
+        bindings: { TEST_MIGRATIONS: migrations, STATUS_PAGE_KEY: "test-status-key" },
       },
     }),
   ],

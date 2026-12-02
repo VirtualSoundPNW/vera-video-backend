@@ -14,6 +14,7 @@ import { config } from "./env";
 import { evaluate } from "./filter";
 import {
   QUOTA_COST,
+  YouTubeError,
   fetchVideoDetails,
   isPlayable,
   playlistPage,
@@ -27,17 +28,28 @@ import type { CrawlKind, SourceRow, VideoStatus } from "./types";
 /**
  * Hard ceiling on sources processed per discovery invocation, independent of
  * DISCOVERY_QUOTA_TARGET. Protects the Workers free-tier subrequest budget
- * (50/invocation): one source with results costs ~10 subrequests (2 YouTube
- * calls + ~8 D1 calls for scoring/storage), so 4 sources (~40) leaves margin.
+ * (50/invocation). One source with results makes ~11 calls: 2 to YouTube
+ * (page + videos.list) and ~9 to D1 (pick, start, 3 lookups, 2 write batches,
+ * advance, finish). 4 sources plus auto-promotion come to ~46, so if D1 calls
+ * count toward that 50 the margin is thin. Cloudflare's limits page gives
+ * calls to its own services a separate, higher cap; if that applies here,
+ * only the ~8 YouTube calls count and this cap is conservative. Re-check that
+ * before raising it.
  */
 const MAX_SOURCES_PER_RUN = 4;
+
+/** crawl_log / endpoint_stats rows older than this are pruned by the refresh job. */
+const HISTORY_KEEP_DAYS = 365;
+
+/** A source whose configuration can never work (e.g. a channel id with no uploads playlist). */
+class SourceConfigError extends Error {}
 
 /** Score a hydrated batch and write it, returning counts for the crawl log. */
 async function scoreAndStore(
   env: Env,
   videos: VideoDetails[],
   at: string
-): Promise<{ kept: number; rejected: number; added: number }> {
+): Promise<{ kept: number; rejected: number; added: number; removed: number }> {
   const { relevanceThreshold } = config(env);
   const videoIds = videos.map((v) => v.videoId);
 
@@ -52,6 +64,7 @@ async function scoreAndStore(
 
   let kept = 0;
   let rejected = 0;
+  let removed = 0;
 
   const rows: db.UpsertVideo[] = videos.map((video) => {
     const decision = evaluate(video, {
@@ -60,10 +73,22 @@ async function scoreAndStore(
       threshold: relevanceThreshold,
     });
 
-    if (decision.keep) kept++;
-    else rejected++;
-
-    const status: VideoStatus = decision.keep ? "active" : "rejected";
+    // Relevant but unplayable in the app's embedded player (see isPlayable)
+    // is stored as 'removed', never 'active'. Otherwise discovery would put
+    // such a video in front of users, and would revive one that refresh had
+    // already removed every time its channel was re-crawled. Each of those
+    // flips would make every client download the row again.
+    let status: VideoStatus;
+    if (!decision.keep) {
+      status = "rejected";
+      rejected++;
+    } else if (!isPlayable(video)) {
+      status = "removed";
+      removed++;
+    } else {
+      status = "active";
+      kept++;
+    }
     return { ...video, score: decision.score, status };
   });
 
@@ -77,7 +102,11 @@ async function scoreAndStore(
   await db.upsertVideos(env.DB, rows, at);
 
   const added = videoIds.filter((id) => !known.has(id)).length;
-  return { kept, rejected, added };
+  return { kept, rejected, added, removed };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -87,10 +116,15 @@ async function scoreAndStore(
  * videos.list (1 unit) — for one extra unit we get full descriptions, tags and
  * durations, which the relevance filter needs and search snippets don't carry.
  */
-async function crawlOneSource(env: Env, source: SourceRow, discoveryPageSize: number): Promise<db.CrawlResult> {
+async function crawlOneSource(
+  env: Env,
+  source: SourceRow,
+  discoveryPageSize: number
+): Promise<{ result: db.CrawlResult; quotaExceeded: boolean }> {
   const at = new Date().toISOString();
   const crawlId = await db.startCrawl(env.DB, "discovery", source.id, at);
   const result: db.CrawlResult = { apiUnits: 0, fetched: 0, kept: 0, rejected: 0, added: 0 };
+  let quotaExceeded = false;
 
   try {
     // Quota is billed per request, so charge before awaiting: a call that
@@ -101,7 +135,9 @@ async function crawlOneSource(env: Env, source: SourceRow, discoveryPageSize: nu
       page = await searchPage(source.value, source.page_token, discoveryPageSize, env.YOUTUBE_API_KEY);
     } else {
       const playlistId = uploadsPlaylistId(source.value);
-      if (!playlistId) throw new Error(`channel_uploads source ${source.id} has a non-UC channel id: ${source.value}`);
+      if (!playlistId) {
+        throw new SourceConfigError(`channel_uploads source ${source.id} has a non-UC channel id: ${source.value}`);
+      }
       result.apiUnits += QUOTA_COST.playlistItems;
       page = await playlistPage(playlistId, source.page_token, discoveryPageSize, env.YOUTUBE_API_KEY);
     }
@@ -111,23 +147,47 @@ async function crawlOneSource(env: Env, source: SourceRow, discoveryPageSize: nu
     if (page.videoIds.length > 0) {
       result.apiUnits += QUOTA_COST.videos;
       const videos = await fetchVideoDetails(page.videoIds, env.YOUTUBE_API_KEY);
-      const counts = await scoreAndStore(env, videos, at);
-      Object.assign(result, counts);
+      Object.assign(result, await scoreAndStore(env, videos, at));
     }
 
     // A null nextPageToken means we reached the end; storing null restarts this
     // source from page 1 next rotation, which is how new uploads get picked up.
     await db.advanceSource(env.DB, source.id, page.nextPageToken, at);
   } catch (error) {
-    result.error = error instanceof Error ? error.message : String(error);
+    result.error = errorMessage(error);
     console.error("discovery failed", { sourceId: source.id, error: result.error });
-    // Still advance last_crawled_at so one broken source cannot wedge the
-    // rotation and starve the others.
-    await db.advanceSource(env.DB, source.id, source.page_token, at);
+
+    const youtube = error instanceof YouTubeError ? error : null;
+    quotaExceeded = youtube?.quotaExceeded ?? false;
+
+    // Normally keep the page token so no page is skipped. But a 400 on a
+    // resumed page means the token itself is bad (expired; invalidPageToken).
+    // Retrying it would fail the same way forever, at 100 units a time for a
+    // search, so start the source over from page 1.
+    const badToken = youtube?.status === 400 && source.page_token !== null;
+    const resumeFrom = badToken ? null : source.page_token;
+
+    // Only failures that say something about *this source* count toward
+    // disabling it: a 4xx (playlist gone, bad query) or a source that can
+    // never work. Quota exhaustion, 5xx, timeouts and D1 hiccups don't.
+    const countsAgainstSource =
+      error instanceof SourceConfigError ||
+      (youtube !== null && youtube.status >= 400 && youtube.status < 500 && !quotaExceeded && !badToken);
+
+    try {
+      // Still advances last_crawled_at, so one broken source can't wedge the
+      // rotation and starve the others.
+      const disabled = await db.recordSourceFailure(env.DB, source.id, resumeFrom, at, countsAgainstSource);
+      if (disabled) {
+        console.warn(`discovery: disabled source ${source.id} after ${db.MAX_SOURCE_FAILURES} consecutive failures`);
+      }
+    } catch (dbError) {
+      console.error("discovery: failed to record source failure", { sourceId: source.id, error: errorMessage(dbError) });
+    }
   }
 
   await db.finishCrawl(env.DB, crawlId, result, new Date().toISOString());
-  return result;
+  return { result, quotaExceeded };
 }
 
 /**
@@ -151,11 +211,11 @@ async function crawlOneSource(env: Env, source: SourceRow, discoveryPageSize: nu
 export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
   const { discoveryPageSize, discoveryQuotaTarget, searchIntervalMinutes, autoPromoteMinActive } = config(env);
 
-  const total: db.CrawlResult = { apiUnits: 0, fetched: 0, kept: 0, rejected: 0, added: 0 };
-  let sourcesProcessed = 0;
+  const total: db.CrawlResult = { apiUnits: 0, fetched: 0, kept: 0, rejected: 0, added: 0, removed: 0 };
+  const processedIds: number[] = [];
   let searchTurnTaken = false;
 
-  while (total.apiUnits < discoveryQuotaTarget && sourcesProcessed < MAX_SOURCES_PER_RUN) {
+  while (total.apiUnits < discoveryQuotaTarget && processedIds.length < MAX_SOURCES_PER_RUN) {
     let source: SourceRow | null = null;
 
     if (!searchTurnTaken) {
@@ -163,26 +223,35 @@ export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
       const cutoff = new Date(Date.now() - searchIntervalMinutes * 60_000).toISOString();
       source = await db.pickDueSearchSource(env.DB, cutoff);
     }
-    // Fill the rest of the run with channel sources. The unfiltered fallback
-    // only matters when no channel sources exist yet (a fresh install seeded
-    // with searches only): better to search ahead of cadence than sit idle.
-    // It only applies to the run's first pick, so a quota target above one
-    // search's cost (~101) can never chain two searches into the same run.
-    source ??= await db.pickSource(env.DB, "channel_uploads");
-    if (!source && sourcesProcessed === 0) source = await db.pickSource(env.DB);
+    // Fill the rest of the run with channel sources not already crawled in
+    // this run. The unfiltered fallback only matters when no channel sources
+    // exist yet (a fresh install seeded with searches only): better to
+    // search ahead of cadence than sit idle. It only applies to the run's
+    // first pick, so a quota target above one search's cost (~101) can never
+    // chain two searches into the same run.
+    source ??= await db.pickSource(env.DB, "channel_uploads", processedIds);
+    if (!source && processedIds.length === 0) source = await db.pickSource(env.DB);
     if (!source) {
-      if (sourcesProcessed === 0) console.warn("discovery: no enabled sources");
+      if (processedIds.length === 0) console.warn("discovery: no enabled sources");
       break;
     }
 
-    const result = await crawlOneSource(env, source, discoveryPageSize);
+    const { result, quotaExceeded } = await crawlOneSource(env, source, discoveryPageSize);
     total.apiUnits += result.apiUnits;
     total.fetched += result.fetched;
     total.kept += result.kept;
     total.rejected += result.rejected;
     total.added += result.added;
+    total.removed = (total.removed ?? 0) + (result.removed ?? 0);
     if (result.error && !total.error) total.error = result.error;
-    sourcesProcessed++;
+    processedIds.push(source.id);
+
+    // Every further call today would fail the same way; stop spending calls
+    // (and filling the error log) until the quota resets.
+    if (quotaExceeded) {
+      console.warn("discovery: YouTube quota exhausted; ending this run early");
+      break;
+    }
 
     // Only search results can surface a channel we aren't already mining, so
     // this only needs to run after search crawls. Newly added sources have a
@@ -206,10 +275,13 @@ export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
  * fully private video is simply absent from the videos.list response (see
  * fetchVideoDetails). But a video can also come back *with* metadata while
  * being unplayable in the app's embedded IFrame player — embedding disabled,
- * or privacy flipped after the fact (common for ended livestreams, which is
- * why a "video unavailable" report tends to have [LIVE] in the title) — so
- * every returned video is also checked with isPlayable before it is allowed
- * to stay (or become) active.
+ * privacy flipped after the fact (common for ended livestreams, which is why
+ * a "video unavailable" report tends to have [LIVE] in the title), age
+ * restriction, or a US region block — so every returned video is also checked
+ * with isPlayable before it is allowed to stay (or become) active.
+ *
+ * Also prunes old crawl_log / endpoint_stats rows; the refresh run is the
+ * cheap one, so it carries the housekeeping.
  */
 export async function runRefresh(env: Env): Promise<db.CrawlResult> {
   const at = new Date().toISOString();
@@ -223,7 +295,9 @@ export async function runRefresh(env: Env): Promise<db.CrawlResult> {
     if (ids.length > 0) {
       result.apiUnits += QUOTA_COST.videos;
       const videos = await fetchVideoDetails(ids, env.YOUTUBE_API_KEY);
-      result.fetched = videos.length;
+      // Every requested id was checked, including the ones that came back
+      // missing, so count those too.
+      result.fetched = ids.length;
 
       const returned = new Set(videos.map((v) => v.videoId));
       const missing = ids.filter((id) => !returned.has(id));
@@ -240,15 +314,34 @@ export async function runRefresh(env: Env): Promise<db.CrawlResult> {
       }
     }
   } catch (error) {
-    result.error = error instanceof Error ? error.message : String(error);
+    result.error = errorMessage(error);
     console.error("refresh failed", { error: result.error });
   }
 
   await db.finishCrawl(env.DB, crawlId, result, new Date().toISOString());
+
+  try {
+    await db.pruneHistory(env.DB, HISTORY_KEEP_DAYS);
+  } catch (error) {
+    console.error("refresh: history pruning failed", { error: errorMessage(error) });
+  }
+
   return result;
 }
 
-/** Map a cron expression to its job. Keep in sync with triggers in wrangler.jsonc. */
+/**
+ * Cron expression → job. Must match the triggers in wrangler.jsonc exactly.
+ * An unknown expression throws rather than falling back to a job: if the
+ * refresh schedule were edited only in wrangler.jsonc, a silent default would
+ * turn refresh into a second discovery run.
+ */
+const CRON_JOBS: Record<string, CrawlKind> = {
+  "0 * * * *": "discovery",
+  "45 * * * *": "refresh",
+};
+
 export function jobForCron(cron: string): CrawlKind {
-  return cron === "45 * * * *" ? "refresh" : "discovery";
+  const job = CRON_JOBS[cron];
+  if (!job) throw new Error(`no job is mapped to cron "${cron}"; update CRON_JOBS in src/crawler.ts`);
+  return job;
 }

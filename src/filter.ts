@@ -36,8 +36,14 @@ export interface Decision {
   reason: string;
 }
 
-/** Decisive: either venue's actual name, however it is punctuated or hashtagged. */
-const STRONG_POSITIVE = [/\bvera project\b/, /\bveraproject\b/, /\bblack lodge\b/];
+/**
+ * Decisive: either venue's actual name, however it is punctuated or hashtagged.
+ * The run-together forms match anywhere inside a token, because hashtags glue
+ * extra words on: #TheVeraProject, #VeraProjectSeattle and #BlackLodgeSeattle
+ * each normalize to a single word. Plain "vera" keeps its word boundaries:
+ * matching it inside tokens would pull in primavera, veracruz and friends.
+ */
+const STRONG_POSITIVE = [/\bvera project\b/, /veraproject/, /\bblack lodge\b/, /blacklodge/];
 const STRONG_POSITIVE_SCORE = 5;
 
 /**
@@ -92,7 +98,6 @@ const STRONG_NEGATIVE_SCORE = -6;
 const NO_MENTION_SCORE = -10;
 
 const VERA = /\bvera\b/;
-const BLACK_LODGE = /\bblack lodge\b/;
 
 /**
  * Lowercase and reduce punctuation to spaces so that "Vera-Project",
@@ -118,7 +123,7 @@ export function scoreCandidate(candidate: Candidate): { score: number; reason: s
   const notes: string[] = [];
   let score = 0;
 
-  if (!VERA.test(text) && !/\bveraproject\b/.test(text) && !BLACK_LODGE.test(text)) {
+  if (!VERA.test(text) && !STRONG_POSITIVE.some((re) => re.test(text))) {
     return { score: NO_MENTION_SCORE, reason: "no mention of vera or black lodge" };
   }
 

@@ -65,10 +65,19 @@ export interface CatalogVideo {
 export interface CatalogResponse {
   /** Server time the response was generated (ISO 8601). */
   generatedAt: string;
-  /** Max updated_at across returned rows; pass back as ?since= for a delta. */
+  /**
+   * Pass back as ?since= for the next delta. For a full catalog, the catalog
+   * version it was read at; for a delta, the last returned row's updated_at.
+   * Null only for an empty catalog.
+   */
   cursor: string | null;
   /** True when this response is a delta rather than the full catalog. */
   delta: boolean;
+  /**
+   * A delta page filled up and more changes remain past `cursor`: sync again
+   * right away. Always false for a full catalog, which is never truncated.
+   */
+  hasMore: boolean;
   count: number;
   videos: CatalogVideo[];
 }

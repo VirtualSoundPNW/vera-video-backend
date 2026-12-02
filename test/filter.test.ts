@@ -39,6 +39,20 @@ describe("scoreCandidate — keeps genuine Vera Project material", () => {
     expect(decision.keep).toBe(true);
   });
 
+  // Hashtags glue words on; each of these normalizes to one token that the
+  // word-bounded patterns missed, so they scored as "no mention" (-10).
+  it.each(["#TheVeraProject", "#VeraProjectSeattle", "#BlackLodgeSeattle", "#blacklodge"])(
+    "keeps the run-together hashtag %s",
+    (tag) => {
+      const decision = evaluate(candidate({ title: "full set", description: tag }), neutral);
+      expect(decision.keep).toBe(true);
+    }
+  );
+
+  it("still ignores words that merely contain 'vera'", () => {
+    expect(scoreCandidate(candidate({ title: "Primavera Sound 2026 full set" })).score).toBeLessThan(THRESHOLD);
+  });
+
   it("keeps 'live at Vera' with venue context but no full name", () => {
     const decision = evaluate(
       candidate({ title: "Band live at Vera", description: "All ages show in Seattle" }),

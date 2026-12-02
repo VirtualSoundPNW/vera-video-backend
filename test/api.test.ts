@@ -94,6 +94,37 @@ describe("GET /catalog", () => {
     expect(after).not.toBe(before);
   });
 
+  // The app treats a full response as the whole catalog and marks anything
+  // missing from it removed, so a capped full response would delete videos
+  // from installed apps.
+  it("returns every active video, even past the delta page size", async () => {
+    const total = db.MAX_PAGE + 50;
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+       INSERT INTO videos (video_id, title, channel_id, published_at, status, first_seen, last_seen, updated_at)
+       SELECT 'v' || i, 'Video ' || i, 'UCvera', '2026-01-01T00:00:00Z', 'active',
+              '2026-07-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z'
+         FROM n`
+    )
+      .bind(total)
+      .run();
+
+    const body = (await SELF.fetch("https://backend.test/catalog").then((r) => r.json())) as CatalogResponse;
+
+    expect(body.count).toBe(total);
+    expect(body.hasMore).toBe(false);
+  });
+
+  it("changes the ETag when a video is removed", async () => {
+    await db.upsertVideos(env.DB, [video("a"), video("b")], "2026-07-01T00:00:00Z");
+    const before = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
+
+    await db.markRemoved(env.DB, ["b"], "2026-07-02T00:00:00Z");
+    const after = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
+
+    expect(after).not.toBe(before);
+  });
+
   it("rejects a malformed since parameter", async () => {
     const res = await SELF.fetch("https://backend.test/catalog?since=yesterday");
     expect(res.status).toBe(400);
@@ -148,6 +179,26 @@ describe("GET /catalog?since= (delta sync)", () => {
     )) as CatalogResponse;
 
     expect(body.count).toBe(0);
+  });
+
+  it("compares a since with a UTC offset by the instant it names, not as text", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-05T02:00:00.000Z");
+
+    // 2026-07-04T20:00-08:00 is 2026-07-05T04:00Z: after the row's update.
+    // Compared raw as text it would sort before it and wrongly include it.
+    const body = (await SELF.fetch(
+      `https://backend.test/catalog?since=${encodeURIComponent("2026-07-04T20:00:00-08:00")}`
+    ).then((r) => r.json())) as CatalogResponse;
+
+    expect(body.count).toBe(0);
+  });
+
+  it("reports hasMore=false when the delta fits in one page", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-05T00:00:00Z");
+    const body = (await SELF.fetch("https://backend.test/catalog?since=2026-07-03T00:00:00Z").then((r) =>
+      r.json()
+    )) as CatalogResponse;
+    expect(body.hasMore).toBe(false);
   });
 
   it("hands back a cursor that yields an empty delta when nothing changed", async () => {

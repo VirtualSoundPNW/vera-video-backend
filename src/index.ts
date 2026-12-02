@@ -15,69 +15,114 @@ import type { CatalogResponse } from "./types";
 
 const app = new Hono<{ Bindings: Env }>();
 
+/**
+ * Paths recorded individually in endpoint_stats. Anything else (scanner
+ * probes, typos) shares one bucket, so the table stays routes × days in size
+ * no matter what gets requested.
+ */
+const TRACKED_PATHS = new Set(["/health", "/catalog", "/stats", "/status"]);
+const UNTRACKED_PATH = "(other)";
+
 // The catalog is public, read-only data; allow browsers to read it for
 // debugging dashboards. The Android client is unaffected by CORS.
 app.use("/*", cors({ origin: "*", allowMethods: ["GET", "HEAD", "OPTIONS"] }));
 
-// Aggregate usage per (day, path) for the /status page. A tracking hiccup
-// must never fail the real request, hence the swallowed catch.
+// Aggregate usage per (day, path) for the /status page. The write runs after
+// the response is sent (waitUntil), so it adds no latency, and a tracking
+// hiccup is logged rather than failing the real request.
 app.use("/*", async (c, next) => {
   await next();
-  try {
-    await db.recordEndpointHit(c.env.DB, new Date().toISOString().slice(0, 10), c.req.path, c.res.status);
-  } catch (err) {
-    console.error("failed to record endpoint stat", err);
-  }
+  const path = TRACKED_PATHS.has(c.req.path) ? c.req.path : UNTRACKED_PATH;
+  const day = new Date().toISOString().slice(0, 10);
+  const status = c.res.status;
+  c.executionCtx.waitUntil(
+    db.recordEndpointHit(c.env.DB, day, path, status).catch((err) => {
+      console.error("failed to record endpoint stat", err);
+    })
+  );
 });
 
 app.get("/health", (c) => c.json({ ok: true, service: "vera-video-backend" }));
 
+const CATALOG_CACHE_CONTROL = "public, max-age=300";
+
+/** A UTC ISO 8601 timestamp: the form every stored updated_at (and so every cursor) takes. */
+const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
 /**
- * GET /catalog          -> full catalog (active videos, newest first)
- * GET /catalog?since=ts -> only rows touched since `ts`, including removals
+ * updated_at is compared as text, which only works between UTC "…Z" strings.
+ * A cursor we handed out is already in that form, and it is used verbatim:
+ * reformatting it (e.g. adding ".000") would change how it sorts against the
+ * stored values. Anything else Date.parse accepted (an offset like -08:00, a
+ * bare date) is converted to UTC first; compared raw, it would sort wrongly.
+ */
+function toCursorForm(raw: string, parsedMs: number): string {
+  return UTC_TIMESTAMP.test(raw) ? raw : new Date(parsedMs).toISOString();
+}
+
+/**
+ * GET /catalog          -> full catalog (every active video, newest first)
+ * GET /catalog?since=ts -> only rows touched since `ts`, including removals,
+ *                          in pages of about db.MAX_PAGE; `hasMore` says
+ *                          whether to sync again with the returned cursor
  *
  * Clients should send back the previous ETag as If-None-Match and, for delta
  * sync, the `cursor` from the last response as `since`.
  */
 app.get("/catalog", async (c) => {
-  const since = c.req.query("since");
+  const rawSince = c.req.query("since");
 
-  const meta = await db.catalogMeta(c.env.DB);
-  const etag = `W/"${meta.count}-${meta.maxUpdated ?? "empty"}-${since ?? "full"}"`;
-
-  if (c.req.header("If-None-Match") === etag) {
-    return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "public, max-age=300" } });
-  }
-
-  let videos;
-  let delta = false;
-  if (since) {
-    if (Number.isNaN(Date.parse(since))) {
+  let since: string | undefined;
+  if (rawSince) {
+    const ms = Date.parse(rawSince);
+    if (Number.isNaN(ms)) {
       return c.json({ error: "`since` must be an ISO 8601 timestamp" }, 400);
     }
-    videos = await db.catalogSince(c.env.DB, since);
-    delta = true;
-  } else {
-    videos = await db.fullCatalog(c.env.DB);
+    since = toCursorForm(rawSince, ms);
   }
 
-  // For a delta, the cursor is the last row's updated_at (rows are ordered by
-  // it), so a truncated page resumes exactly where it stopped. For a full
-  // catalog it is the global max, so the next delta covers everything since.
-  const cursor = delta ? (videos.at(-1)?.updatedAt ?? since ?? null) : meta.maxUpdated;
+  // One index seek, so an unchanged catalog costs almost nothing to answer.
+  const version = await db.catalogVersion(c.env.DB);
+  const etagFor = (v: string | null) => `W/"${v ?? "empty"}-${since ?? "full"}"`;
 
-  const body: CatalogResponse = {
-    generatedAt: new Date().toISOString(),
-    cursor,
-    delta,
-    count: videos.length,
-    videos,
-  };
+  if (c.req.header("If-None-Match") === etagFor(version)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: etagFor(version), "Cache-Control": CATALOG_CACHE_CONTROL },
+    });
+  }
 
-  return c.json(body, 200, {
-    ETag: etag,
-    "Cache-Control": "public, max-age=300",
-  });
+  let body: CatalogResponse;
+  let etag: string;
+  if (since) {
+    // A delta's cursor is the last row's updated_at, so the next request
+    // resumes exactly where this page stopped.
+    const page = await db.catalogSince(c.env.DB, since);
+    body = {
+      generatedAt: new Date().toISOString(),
+      cursor: page.cursor,
+      delta: true,
+      hasMore: page.hasMore,
+      count: page.videos.length,
+      videos: page.videos,
+    };
+    etag = etagFor(version);
+  } else {
+    // A full catalog's cursor is the catalog version read with the rows, so
+    // the next delta covers everything since this snapshot.
+    const full = await db.fullCatalog(c.env.DB);
+    body = {
+      generatedAt: new Date().toISOString(),
+      cursor: full.version,
+      delta: false,
+      hasMore: false,
+      count: full.videos.length,
+      videos: full.videos,
+    };
+    etag = etagFor(full.version);
+  }
+
+  return c.json(body, 200, { ETag: etag, "Cache-Control": CATALOG_CACHE_CONTROL });
 });
 
 /** Crawl history — the tuning surface for the relevance filter and quota use. */
@@ -86,17 +131,33 @@ app.get("/stats", async (c) => {
   return c.json({ activeVideos: meta.count, lastUpdated: meta.maxUpdated, recentCrawls: crawls });
 });
 
+/**
+ * Constant-time key check. Both sides are hashed first so the comparison
+ * doesn't leak the expected key's length either. A missing or empty
+ * configured key never matches: if STATUS_PAGE_KEY isn't set, the page is
+ * closed, not open to anyone.
+ */
+async function statusKeyMatches(given: string | undefined, expected: string | undefined): Promise<boolean> {
+  if (!expected || !given) return false;
+  const encoder = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(given)),
+    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
+  ]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
 /** Operator dashboard: videos over time, quota burn, errors, endpoint usage. */
 app.get("/status", async (c) => {
   const key = c.req.query("key");
-  if (key !== c.env.STATUS_PAGE_KEY) {
+  if (!(await statusKeyMatches(key, c.env.STATUS_PAGE_KEY))) {
     // 404, not 401/403 — don't confirm to a scanner that this route exists.
     return c.text("not found", 404);
   }
 
   const windowDays = parseWindowDays(c.req.query("days"));
   const data = await gatherStatusData(c.env.DB, windowDays);
-  return c.html(renderStatusPage(data, key), 200, {
+  return c.html(renderStatusPage(data, key!), 200, {
     // The URL carries a secret in its query string — must never be cached
     // anywhere the key could leak from (browser or shared/edge cache).
     "Cache-Control": "private, no-store",
@@ -115,16 +176,15 @@ export default {
 
   // Cron triggers are at-least-once, so both jobs are written to be safe to
   // re-run: discovery upserts by video_id, refresh only rewrites metadata.
+  // The job is awaited rather than handed to waitUntil, so a thrown error
+  // shows up as a failed cron run instead of an unhandled rejection.
   //
   // Test locally against `wrangler dev` with:
-  //   curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"
-  //   curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=45+3+*+*+*"
-  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  //   curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"     # discovery
+  //   curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=45+*+*+*+*"    # refresh
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const job = jobForCron(controller.cron);
-    ctx.waitUntil(
-      (job === "refresh" ? runRefresh(env) : runDiscovery(env)).then((result) => {
-        console.log(`${job} complete`, result);
-      })
-    );
+    const result = await (job === "refresh" ? runRefresh(env) : runDiscovery(env));
+    console.log(`${job} complete`, result);
   },
 } satisfies ExportedHandler<Env>;
