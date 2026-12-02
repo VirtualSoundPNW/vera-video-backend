@@ -27,7 +27,7 @@ Findings are ranked by severity. Each one has a location, the failure and a sugg
 | 7 | **Fixed.** Unknown paths share one `(other)` bucket, and the write runs in `waitUntil`. |
 | 8 | **Fixed.** The ETag comes from `catalogVersion`, one index seek. |
 | 9 | **Partly.** The response no longer selects unused columns, and the full catalog's rows and version come from one transaction. Precomputing the response needs a new KV or R2 binding, so it is deferred. |
-| 10 | **Partly.** Migration 0007 upserts the 0003/0005 channel policies and disables the search by `(kind, value)`. The search source that exists only in production is **not** added, because its exact query isn't recorded in git. |
+| 10 | **Fixed.** Migration 0007 upserts the 0003/0005 channel policies and disables the search by `(kind, value)`. Migration 0008 adds `Black Lodge Seattle`, the search that existed only in production (id 10), so a fresh database has the same 7 enabled searches. |
 | 11 | **Fixed.** Ecosystem changed to `npm`, and `github-actions` added. |
 | 12 | **Fixed.** Overrides rekeyed as security floors (`pkg@<x`). The lockfile is unchanged. |
 | 13 | **Fixed** for age restriction, US region blocks and dead upload statuses. Upcoming premieres are deliberately still treated as playable, because the player shows a countdown for them, not an error. |
