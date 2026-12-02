@@ -3,6 +3,7 @@
  * never interpolate values into SQL.
  */
 
+import { pacificOffsetHours, quotaDayStart } from "./time";
 import type {
   CatalogVideo,
   ChannelPolicy,
@@ -14,8 +15,19 @@ import type {
   VideoStatus,
 } from "./types";
 
-/** Safety cap on rows returned in one catalog response. */
+/**
+ * Target rows per delta response. A delta can exceed it slightly: a page is
+ * never cut inside a group of rows sharing one updated_at (see catalogSince).
+ * The full catalog is not capped at all; see fullCatalog.
+ */
 export const MAX_PAGE = 2000;
+
+/**
+ * Consecutive client-side (4xx) failures after which a source is disabled,
+ * e.g. a deleted channel whose uploads playlist now 404s. Quota exhaustion and
+ * 5xx/network errors don't count: those say nothing about the source itself.
+ */
+export const MAX_SOURCE_FAILURES = 10;
 
 /** D1 batches are capped at 1,000 statements on the free plan. */
 const MAX_BATCH = 1000;
@@ -33,17 +45,35 @@ const SOURCE_COLUMNS = `id, kind, value, label, enabled, page_token, last_crawle
 /**
  * Least-recently-crawled enabled source; NULLs (never crawled) sort first.
  * Optionally restricted to one kind, so the crawler can budget cheap
- * channel_uploads sources separately from expensive searches.
+ * channel_uploads sources separately from expensive searches. `excludeIds`
+ * skips sources already crawled in the current run, so a small pool can't
+ * hand the same source back twice in one invocation.
  */
-export async function pickSource(db: D1Database, kind?: SourceKind): Promise<SourceRow | null> {
-  const statement = db.prepare(
-    `SELECT ${SOURCE_COLUMNS}
-       FROM sources
-      WHERE enabled = 1${kind ? " AND kind = ?" : ""}
-      ORDER BY last_crawled_at IS NOT NULL, last_crawled_at ASC
-      LIMIT 1`
-  );
-  return (kind ? statement.bind(kind) : statement).first<SourceRow>();
+export async function pickSource(
+  db: D1Database,
+  kind?: SourceKind,
+  excludeIds: number[] = []
+): Promise<SourceRow | null> {
+  const conditions = ["enabled = 1"];
+  const params: Array<string | number> = [];
+  if (kind) {
+    conditions.push("kind = ?");
+    params.push(kind);
+  }
+  if (excludeIds.length > 0) {
+    conditions.push(`id NOT IN (${excludeIds.map(() => "?").join(",")})`);
+    params.push(...excludeIds);
+  }
+  return db
+    .prepare(
+      `SELECT ${SOURCE_COLUMNS}
+         FROM sources
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY last_crawled_at IS NOT NULL, last_crawled_at ASC
+        LIMIT 1`
+    )
+    .bind(...params)
+    .first<SourceRow>();
 }
 
 /** Stalest enabled search source not crawled since `cutoff`; null when none is due. */
@@ -89,6 +119,7 @@ export async function autoPromoteChannels(db: D1Database, minActive: number): Pr
   return result.meta.changes ?? 0;
 }
 
+/** A successful crawl: store where to resume and clear the failure streak. */
 export async function advanceSource(
   db: D1Database,
   sourceId: number,
@@ -96,9 +127,39 @@ export async function advanceSource(
   at: string
 ): Promise<void> {
   await db
-    .prepare(`UPDATE sources SET page_token = ?, last_crawled_at = ? WHERE id = ?`)
+    .prepare(`UPDATE sources SET page_token = ?, last_crawled_at = ?, consecutive_failures = 0 WHERE id = ?`)
     .bind(nextPageToken, at, sourceId)
     .run();
+}
+
+/**
+ * A failed crawl. last_crawled_at always advances so one broken source can't
+ * wedge the rotation. `pageToken` is what to resume from: the same token
+ * normally (so no page is skipped), or null when the token itself was the
+ * problem. `countsAgainstSource` grows the failure streak; at
+ * MAX_SOURCE_FAILURES the source is disabled. Returns whether that happened.
+ */
+export async function recordSourceFailure(
+  db: D1Database,
+  sourceId: number,
+  pageToken: string | null,
+  at: string,
+  countsAgainstSource: boolean
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `UPDATE sources
+          SET page_token = ?,
+              last_crawled_at = ?,
+              consecutive_failures = consecutive_failures + ?,
+              enabled = CASE WHEN consecutive_failures + ? >= ? THEN 0 ELSE enabled END
+        WHERE id = ?
+        RETURNING consecutive_failures`
+    )
+    .bind(pageToken, at, countsAgainstSource ? 1 : 0, countsAgainstSource ? 1 : 0, MAX_SOURCE_FAILURES, sourceId)
+    .first<{ consecutive_failures: number }>();
+  // True only on the failure that crossed the threshold, not on every later one.
+  return countsAgainstSource && row?.consecutive_failures === MAX_SOURCE_FAILURES;
 }
 
 /* ------------------------- channels & overrides -------------------------- */
@@ -174,9 +235,9 @@ export interface UpsertVideo {
  * and is deliberately excluded from that comparison.
  */
 export async function upsertVideos(db: D1Database, videos: UpsertVideo[], at: string): Promise<void> {
-  const statements = videos.map((v) =>
-    db
-      .prepare(
+  if (videos.length === 0) return;
+  // Prepared once and bound per row, rather than re-preparing this SQL for each video.
+  const upsert = db.prepare(
         `INSERT INTO videos (
            video_id, title, description, channel_id, channel_title, published_at,
            duration_seconds, thumbnail_url, tags, score, status,
@@ -198,6 +259,7 @@ export async function upsertVideos(db: D1Database, videos: UpsertVideo[], at: st
              WHEN videos.title            IS NOT excluded.title
                OR videos.description      IS NOT excluded.description
                OR videos.channel_title    IS NOT excluded.channel_title
+               OR videos.published_at     IS NOT excluded.published_at
                OR videos.duration_seconds IS NOT excluded.duration_seconds
                OR videos.thumbnail_url    IS NOT excluded.thumbnail_url
                OR videos.tags             IS NOT excluded.tags
@@ -205,24 +267,25 @@ export async function upsertVideos(db: D1Database, videos: UpsertVideo[], at: st
              THEN excluded.updated_at
              ELSE videos.updated_at
            END`
-      )
-      .bind(
-        v.videoId,
-        v.title,
-        v.description,
-        v.channelId,
-        v.channelTitle,
-        v.publishedAt,
-        v.durationSeconds,
-        v.thumbnailUrl,
-        JSON.stringify(v.tags),
-        v.score,
-        v.status,
-        at,
-        at,
-        at,
-        at
-      )
+  );
+  const statements = videos.map((v) =>
+    upsert.bind(
+      v.videoId,
+      v.title,
+      v.description,
+      v.channelId,
+      v.channelTitle,
+      v.publishedAt,
+      v.durationSeconds,
+      v.thumbnailUrl,
+      JSON.stringify(v.tags),
+      v.score,
+      v.status,
+      at,
+      at,
+      at,
+      at
+    )
   );
   await batched(db, statements);
 }
@@ -253,7 +316,23 @@ export async function markRemoved(db: D1Database, videoIds: string[], at: string
 
 /* ------------------------------- catalog -------------------------------- */
 
-function toCatalogVideo(row: VideoRow): CatalogVideo {
+/** Just the columns the catalog response carries; score and bookkeeping timestamps stay server-side. */
+type CatalogRow = Pick<
+  VideoRow,
+  | "video_id"
+  | "title"
+  | "description"
+  | "channel_id"
+  | "channel_title"
+  | "published_at"
+  | "duration_seconds"
+  | "thumbnail_url"
+  | "tags"
+  | "status"
+  | "updated_at"
+>;
+
+function toCatalogVideo(row: CatalogRow): CatalogVideo {
   let tags: string[] = [];
   try {
     const parsed = JSON.parse(row.tags);
@@ -277,42 +356,95 @@ function toCatalogVideo(row: VideoRow): CatalogVideo {
 }
 
 const CATALOG_COLUMNS = `video_id, title, description, channel_id, channel_title, published_at,
-  duration_seconds, thumbnail_url, tags, score, status, first_seen, last_seen, updated_at, checked_at`;
+  duration_seconds, thumbnail_url, tags, status, updated_at`;
 
-/** Full catalog: active videos only, newest first. */
-export async function fullCatalog(db: D1Database, limit = MAX_PAGE): Promise<CatalogVideo[]> {
-  const { results } = await db
-    .prepare(`SELECT ${CATALOG_COLUMNS} FROM videos WHERE status = 'active' ORDER BY published_at DESC LIMIT ?`)
-    .bind(limit)
-    .all<VideoRow>();
-  return results.map(toCatalogVideo);
+/**
+ * Which rows a delta carries. 'removed' rows are included so clients can
+ * prune. 'rejected' rows only when they changed after first discovery
+ * (`updated_at > first_seen`), which is how a video that was active and later
+ * rejected looks (a filter change, a channel block); without them, clients
+ * that already synced the video would keep showing it. Rejected at first
+ * sight never changes after insert, so the ~60K filtered-out candidates never
+ * reach clients. The app treats any status other than 'active' as hidden.
+ */
+const DELTA_ROWS = `(status IN ('active', 'removed') OR (status = 'rejected' AND updated_at > first_seen))`;
+
+/**
+ * Catalog version: the newest updated_at across *every* row. One index seek
+ * on idx_videos_updated_at, so it is cheap enough to run on every request
+ * (including ones answered 304). Every client-visible change moves it,
+ * removals and status flips included, because each of those bumps the row's
+ * updated_at. Newly inserted rejected rows move it too, which only costs a
+ * client an empty delta.
+ */
+export async function catalogVersion(db: D1Database): Promise<string | null> {
+  const row = await db.prepare(`SELECT MAX(updated_at) AS version FROM videos`).first<{ version: string | null }>();
+  return row?.version ?? null;
 }
 
 /**
- * Delta: everything touched since `since`, ordered by the cursor column.
- * Includes 'removed' rows so clients can prune. 'rejected' rows are included
- * only when they changed after first discovery (`updated_at > first_seen`),
- * which is how a video that was active and later rejected looks (a filter
- * change, a channel block). Without them, clients that already synced the
- * video would keep showing it. Rejected at first sight never changes after
- * insert, so the ~60K filtered-out candidates never reach clients. The app
- * treats any status other than 'active' as hidden.
+ * Full catalog: every active video, newest first, plus the catalog version
+ * read in the same transaction (a D1 batch), so the version is exactly the
+ * state the rows came from. Deliberately uncapped: the app treats a full
+ * response as the complete catalog and marks anything missing from it as
+ * removed, so truncating it would delete videos from installed apps.
  */
-export async function catalogSince(db: D1Database, since: string, limit = MAX_PAGE): Promise<CatalogVideo[]> {
-  const { results } = await db
+export async function fullCatalog(db: D1Database): Promise<{ videos: CatalogVideo[]; version: string | null }> {
+  const [versionResult, rowsResult] = await db.batch([
+    db.prepare(`SELECT MAX(updated_at) AS version FROM videos`),
+    db.prepare(`SELECT ${CATALOG_COLUMNS} FROM videos WHERE status = 'active' ORDER BY published_at DESC`),
+  ]);
+  const version = (versionResult!.results[0] as { version: string | null } | undefined)?.version ?? null;
+  return { videos: (rowsResult!.results as CatalogRow[]).map(toCatalogVideo), version };
+}
+
+export interface DeltaPage {
+  videos: CatalogVideo[];
+  /** Pass back as `since` to continue; the last row's updated_at, or `since` itself when empty. */
+  cursor: string;
+  /** More rows exist past `cursor`; the client should sync again. */
+  hasMore: boolean;
+}
+
+/**
+ * Delta: rows touched after `since`, oldest change first, about `limit` per
+ * page. The cursor is a plain updated_at timestamp, and the next page asks
+ * for `updated_at > cursor`. Many rows share one updated_at (a crawl writes
+ * its whole batch with one timestamp; data migrations stamp hundreds at
+ * once), so a page that fills up is extended to the end of its last
+ * timestamp's group. Cutting inside a group would skip the rest of it.
+ */
+export async function catalogSince(db: D1Database, since: string, limit = MAX_PAGE): Promise<DeltaPage> {
+  const { results: page } = await db
     .prepare(
       `SELECT ${CATALOG_COLUMNS} FROM videos
-        WHERE updated_at > ?
-          AND (status IN ('active', 'removed') OR (status = 'rejected' AND updated_at > first_seen))
-        ORDER BY updated_at ASC
+        WHERE updated_at > ? AND ${DELTA_ROWS}
+        ORDER BY updated_at ASC, video_id ASC
         LIMIT ?`
     )
     .bind(since, limit)
-    .all<VideoRow>();
-  return results.map(toCatalogVideo);
+    .all<CatalogRow>();
+
+  const last = page.at(-1);
+  if (!last || page.length < limit) {
+    return { videos: page.map(toCatalogVideo), cursor: last?.updated_at ?? since, hasMore: false };
+  }
+
+  const [tailResult, moreResult] = await db.batch([
+    db
+      .prepare(
+        `SELECT ${CATALOG_COLUMNS} FROM videos
+          WHERE updated_at = ? AND video_id > ? AND ${DELTA_ROWS}
+          ORDER BY video_id ASC`
+      )
+      .bind(last.updated_at, last.video_id),
+    db.prepare(`SELECT 1 AS more FROM videos WHERE updated_at > ? AND ${DELTA_ROWS} LIMIT 1`).bind(last.updated_at),
+  ]);
+  const rows = [...page, ...(tailResult!.results as CatalogRow[])];
+  return { videos: rows.map(toCatalogVideo), cursor: last.updated_at, hasMore: moreResult!.results.length > 0 };
 }
 
-/** Cheap fingerprint of catalog state, used for the ETag. */
+/** Active count and newest active change, for /stats and /status (not the ETag; see catalogVersion). */
 export async function catalogMeta(db: D1Database): Promise<{ count: number; maxUpdated: string | null }> {
   const row = await db
     .prepare(`SELECT COUNT(*) AS count, MAX(updated_at) AS max_updated FROM videos WHERE status = 'active'`)
@@ -336,7 +468,10 @@ export interface CrawlResult {
   kept: number;
   rejected: number;
   added: number;
-  /** Marked removed this run (gone or unplayable) — only refresh sets this. */
+  /**
+   * Stored as removed this run. Refresh: re-checked videos found gone or
+   * unplayable. Discovery: relevant videos that were unplayable when found.
+   */
   removed?: number;
   error?: string;
 }
@@ -388,13 +523,17 @@ export interface DayCount {
   count: number;
 }
 
-/** New rows added to the catalog per day, most recent `sinceDays` days. */
+/**
+ * Videos added to the catalog per day, most recent `sinceDays` days, by first
+ * discovery. Rows rejected by the filter are left out: they never reached
+ * the catalog, and they outnumber real additions many times over.
+ */
 export async function videosAddedByDay(db: D1Database, sinceDays: number): Promise<DayCount[]> {
   const { results } = await db
     .prepare(
       `SELECT date(first_seen) AS day, COUNT(*) AS count
          FROM videos
-        WHERE first_seen >= date('now', ?)
+        WHERE first_seen >= date('now', ?) AND status != 'rejected'
         GROUP BY day
         ORDER BY day`
     )
@@ -412,8 +551,8 @@ export interface RefreshDayCounts {
 /**
  * Refresh's hourly liveness check, per day: how many videos it re-checked
  * (`fetched`) and how many of those it found gone or unplayable (`removed`) —
- * see isPlayable in src/youtube.ts. Discovery runs are excluded; they don't
- * set `removed`.
+ * see isPlayable in src/youtube.ts. Discovery runs are excluded: their
+ * `removed` counts unplayable videos stored on first sight, not re-checks.
  */
 export async function refreshActivityByDay(db: D1Database, sinceDays: number): Promise<RefreshDayCounts[]> {
   const { results } = await db
@@ -429,27 +568,52 @@ export async function refreshActivityByDay(db: D1Database, sinceDays: number): P
   return results;
 }
 
-/** YouTube quota spent per day, most recent `sinceDays` days. */
-export async function quotaUsedByDay(db: D1Database, sinceDays: number): Promise<DayCount[]> {
+/**
+ * YouTube quota spent per *quota day*, most recent `sinceDays` days. YouTube
+ * resets quota at midnight Pacific, so rows are bucketed by Pacific date. The
+ * current UTC offset is applied to the whole window, so the buckets either
+ * side of a DST switch are off by an hour. That doesn't matter on a chart.
+ */
+export async function quotaUsedByDay(db: D1Database, sinceDays: number, now = new Date()): Promise<DayCount[]> {
+  const offsetHours = pacificOffsetHours(now);
+  const windowStart = new Date(Date.parse(quotaDayStart(now)) - sinceDays * 86_400_000).toISOString();
   const { results } = await db
     .prepare(
-      `SELECT date(started_at) AS day, SUM(api_units) AS count
+      `SELECT date(started_at, ?) AS day, SUM(api_units) AS count
          FROM crawl_log
-        WHERE started_at >= date('now', ?)
+        WHERE started_at >= ?
         GROUP BY day
         ORDER BY day`
     )
-    .bind(`-${sinceDays} days`)
+    .bind(`${offsetHours} hours`, windowStart)
     .all<DayCount>();
   return results;
 }
 
-/** Quota spent so far today, to compare against the 10,000/day cap. */
-export async function quotaUsedToday(db: D1Database): Promise<number> {
+/**
+ * Quota spent in the current quota day (since midnight Pacific), to compare
+ * against the 10,000/day cap. A range on started_at, so idx_crawl_log_started
+ * applies.
+ */
+export async function quotaUsedToday(db: D1Database, now = new Date()): Promise<number> {
   const row = await db
-    .prepare(`SELECT COALESCE(SUM(api_units), 0) AS count FROM crawl_log WHERE date(started_at) = date('now')`)
+    .prepare(`SELECT COALESCE(SUM(api_units), 0) AS count FROM crawl_log WHERE started_at >= ?`)
+    .bind(quotaDayStart(now))
     .first<{ count: number }>();
   return row?.count ?? 0;
+}
+
+/**
+ * Delete operational history older than `keepDays`: crawl_log and
+ * endpoint_stats otherwise grow forever. Keep this well beyond the status
+ * page's widest window (90 days).
+ */
+export async function pruneHistory(db: D1Database, keepDays: number): Promise<void> {
+  const modifier = `-${keepDays} days`;
+  await db.batch([
+    db.prepare(`DELETE FROM crawl_log WHERE started_at < date('now', ?)`).bind(modifier),
+    db.prepare(`DELETE FROM endpoint_stats WHERE day < date('now', ?)`).bind(modifier),
+  ]);
 }
 
 /** Most recent crawl runs that failed, for the status page's error list. */

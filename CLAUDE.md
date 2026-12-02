@@ -48,6 +48,7 @@ curl "http://localhost:8787/stats"                                        # insp
 | `src/env.ts` | Var parsing (`Env` itself is ambient — see below) |
 | `src/charts.ts` | Dependency-free inline SVG chart helpers |
 | `src/status.ts` | Data gathering + HTML for `GET /status` |
+| `src/time.ts` | Pacific-time helpers: YouTube's quota day starts at midnight Pacific |
 | `migrations/` | D1 schema |
 
 ## Design decisions worth knowing before changing things
@@ -91,12 +92,16 @@ curl "http://localhost:8787/stats"                                        # insp
   so clients can prune. `rejected` rows are kept too, for filter tuning.
 - **"Vanished" includes unplayable, not just absent.** `videos.list` keeps
   returning full metadata for a video whose owner made it private or disabled
-  embedding — it hasn't disappeared from the API, but it's still unplayable in
-  the app's embedded IFrame player. `runRefresh` treats both cases (missing
-  entirely, or returned but failing `isPlayable` in `src/youtube.ts`) as
-  removed. This is common for ended livestreams, which is why "video
-  unavailable" reports skew toward `[LIVE]`-titled videos — but the title
-  itself is not the signal to check.
+  embedding (or that is age-restricted or US-region-blocked) — it hasn't
+  disappeared from the API, but it's still unplayable in the app's embedded
+  IFrame player. `runRefresh` treats both cases (missing entirely, or returned
+  but failing `isPlayable` in `src/youtube.ts`) as removed. Discovery applies
+  `isPlayable` too (in `scoreAndStore`): a relevant but unplayable video is
+  stored `removed`, never `active`. Without that, every channel re-crawl
+  revived videos refresh had removed, and each flip made every client
+  download them again. Unplayability is common for ended livestreams, which
+  is why "video unavailable" reports skew toward `[LIVE]`-titled videos — but
+  the title itself is not the signal to check.
 - **`refresh` now runs hourly** (`45 * * * *`, offset from discovery's `:00`)
   instead of nightly, specifically so this playability check reaches the
   whole active catalog roughly weekly instead of over months — at
@@ -109,18 +114,38 @@ curl "http://localhost:8787/stats"                                        # insp
   matching the new rule and flip them by hand (or via `overrides`) after any
   change that loosens the filter.
 - **A broken source must not wedge the rotation** — discovery advances
-  `last_crawled_at` even on failure, but preserves `page_token` so no page is
-  skipped.
+  `last_crawled_at` even on failure, and normally preserves `page_token` so no
+  page is skipped. Two exceptions. A 400 on a resumed page means the token
+  itself expired, so the source restarts from page 1 rather than retrying a
+  dead token forever. And `sources.consecutive_failures` counts client errors
+  (4xx other than quota, or a non-UC channel id): at `MAX_SOURCE_FAILURES`
+  (10) in `db.ts` the source is disabled. Quota exhaustion, 5xx and timeouts
+  don't count. A `quotaExceeded` response also ends the discovery run early.
+- **The delta cursor is a plain `updated_at` string, used verbatim.** Many rows
+  share one timestamp (a crawl writes its batch with one `at`; data
+  migrations stamp hundreds at once), so `catalogSince` never ends a page
+  inside such a group, and it reports `hasMore`. The full catalog is
+  deliberately uncapped: the app treats a full response as the complete
+  catalog and marks anything missing from it as removed. The ETag comes from
+  `catalogVersion` (MAX `updated_at` over *all* rows, one index seek), not a
+  count. Every client-visible change bumps some row's `updated_at`.
 - **The Vera Project's channel ID is deliberately not hardcoded.** Inventing a
   plausible `UC...` would silently crawl the wrong channel. The crawler records
   every channel it meets as `neutral` for an operator to promote (see README).
   Promotions and other `sources`/`channels` tuning belong in a new migration
-  file, not a raw `wrangler d1 execute` write — see
-  `migrations/0003_promote_high_yield_channels.sql` for the pattern. That
-  keeps operator tuning under git, not just live in D1.
+  file, not a raw `wrangler d1 execute` write. That keeps operator tuning
+  under git, not just live in D1. Set a channel's policy with an *upsert*
+  (`INSERT … ON CONFLICT (channel_id) DO UPDATE … WHERE channels.policy =
+  'neutral'`), as `migrations/0007_review_fixes.sql` does, not a bare
+  `UPDATE`. On a fresh database the channel row doesn't exist yet, so an
+  `UPDATE` (as in 0003/0005) silently does nothing. Target sources by
+  `(kind, value)`, never by autoincrement `id`.
 - **`GET /status` is gated by `?key=` against `STATUS_PAGE_KEY`, not public.**
   A wrong/missing key 404s rather than 401/403, so a scanner can't tell the
-  route exists. Because the secret rides in the URL, the response always sets
+  route exists. An unset or empty `STATUS_PAGE_KEY` locks the page rather than
+  opening it; tests pin the key in `vitest.config.ts`, because CI's
+  `.dev.vars` is the empty example. The comparison is constant-time. Because
+  the secret rides in the URL, the response always sets
   `Cache-Control: private, no-store` — don't let that regress or the key can
   leak into a shared/edge cache.
 

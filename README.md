@@ -26,20 +26,23 @@ Routing uses **Hono**; tests run in the real Workers runtime via
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /catalog` | Full catalog: active videos, newest first. |
-| `GET /catalog?since=<iso8601>` | Delta: only rows changed since the cursor, including removals so clients can prune. A video that was active and later rejected (filter change, channel block) comes back with `status: "rejected"`; clients hide anything that isn't `active`. |
+| `GET /catalog` | Full catalog: every active video, newest first. Never truncated: clients treat it as the complete catalog. |
+| `GET /catalog?since=<iso8601>` | Delta: only rows changed since the cursor, including removals so clients can prune. A video that was active and later rejected (filter change, channel block) comes back with `status: "rejected"`; clients hide anything that isn't `active`. Paged at about 2,000 rows; `hasMore: true` means sync again with the returned cursor. A page is never cut inside a group of rows sharing one `updatedAt`, so it can run slightly over. |
 | `GET /stats` | Catalog size and recent crawl history. |
 | `GET /status?key=<STATUS_PAGE_KEY>&days=<7\|30\|90>` | Human-readable dashboard: videos over time, catalog availability (a pie of active vs. refresh-removed), refresh's daily checked/marked-unavailable counts, quota burn, crawl errors, endpoint traffic — each chart has axis scales and gridlines, and `days` (default 30) picks the window. Gated by a secret key; wrong/missing key 404s. |
 | `GET /health` | Liveness. |
 
 Responses carry an `ETag`; send it back as `If-None-Match` to get a `304`.
-Each response includes a `cursor` — pass it as `since` on the next sync.
+The ETag comes from the newest `updated_at` across all rows (one index seek),
+so checking it costs almost nothing. Each response includes a `cursor`: pass it
+back as `since`, verbatim, on the next sync.
 
 ```jsonc
 {
   "generatedAt": "2026-07-16T19:52:57.290Z",
   "cursor": "2026-07-16T03:45:00.000Z",
   "delta": false,
+  "hasMore": false,
   "count": 2,
   "videos": [
     {
@@ -87,8 +90,11 @@ Two cron schedules, dispatched by `controller.cron` in `src/index.ts`:
   updates metadata, re-applies the filter so rule changes reach existing rows,
   and marks a video `removed` if it's either gone (absent from the response —
   deleted or fully private) or still returned but unplayable in the app's
-  embedded IFrame player (`status.privacyStatus === "private"` or
-  `status.embeddable === false`; see `isPlayable` in `src/youtube.ts`). That
+  embedded IFrame player: private, embedding disabled, age-restricted,
+  region-blocked in the US, or an upload that failed or was deleted/rejected
+  (see `isPlayable` in `src/youtube.ts`). Discovery applies the same check,
+  so a newly found unplayable video is stored `removed` rather than `active`,
+  and a re-crawl never revives one refresh already removed. That
   second case is why "video unavailable" reports skew toward `[LIVE]`-titled
   videos: a livestream can end and flip private, or have embedding disabled,
   while videos.list keeps returning its metadata as if nothing changed — title
@@ -97,8 +103,8 @@ Two cron schedules, dispatched by `controller.cron` in `src/index.ts`:
   ~5,000-video catalog in under a week, for +24 quota units/day.
 
 `MAX_SOURCES_PER_RUN` is what actually keeps each invocation inside the
-free-tier envelope (10 ms CPU, 50 subrequests) — one source with results costs
-~10 subrequests. Quota spend is governed almost entirely by the search
+free-tier envelope (10 ms CPU, 50 subrequests) — one source with results makes
+~11 calls (2 to YouTube, the rest to D1). Quota spend is governed almost entirely by the search
 cadence: `enabled searches × (1440 / SEARCH_INTERVAL_MINUTES) × ~101` units,
 capped at 24 search runs/day (one per cron invocation). At the defaults (7
 searches, every 420 min) that cap is exactly met: every run does one search
@@ -144,11 +150,16 @@ wrangler d1 execute vera-video --remote --command \
 But the actual promotion — anything that changes `channels` or `sources` — should
 go in a new migration file instead of a raw `d1 execute` write, so the change has
 a git trail and `npm run db:migrate:remote` can reproduce it if the database is
-ever rebuilt. See `migrations/0003_promote_high_yield_channels.sql` for the
-pattern (`INSERT OR IGNORE` for sources, so it's safe to re-run):
+ever rebuilt. Upsert the channel rather than `UPDATE` it: on a fresh database
+the row doesn't exist until the crawler meets the channel, so a bare `UPDATE`
+does nothing there (see `migrations/0007_review_fixes.sql`). Use
+`INSERT OR IGNORE` for sources, so it's safe to re-run:
 
 ```sql
-UPDATE channels SET policy = 'allow' WHERE channel_id = 'UC…';
+INSERT INTO channels (channel_id, title, policy, first_seen)
+  VALUES ('UC…', 'The Vera Project', 'allow', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  ON CONFLICT (channel_id) DO UPDATE SET policy = excluded.policy
+  WHERE channels.policy = 'neutral';
 
 -- Then crawl its uploads at 1 unit/page instead of 100:
 INSERT OR IGNORE INTO sources (kind, value, label)

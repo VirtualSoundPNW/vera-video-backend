@@ -2,6 +2,7 @@
 
 import { barChart, pieChart, sparkline, type Point } from "./charts";
 import * as db from "./db";
+import { pacificDate } from "./time";
 
 /** YouTube's default per-project cap; not something this app configures. */
 const DAILY_QUOTA_CAP = 10_000;
@@ -62,12 +63,49 @@ export async function gatherStatusData(d1: D1Database, windowDays: number): Prom
   };
 }
 
-function toPoints(rows: db.DayCount[]): Point[] {
-  return rows.map((r) => ({ label: r.day, value: r.count }));
+const DAY_MS = 86_400_000;
+
+/**
+ * One point per calendar day from `windowDays` before `endDay` through
+ * `endDay`, with 0 for days that have no row. The queries only return days
+ * with data, and plotting those alone would draw a 5-day gap as two adjacent
+ * points, so the x-axis would stop being linear in time.
+ */
+export function fillDays(points: Point[], windowDays: number, endDay: string): Point[] {
+  const byDay = new Map(points.map((p) => [p.label, p.value]));
+  const end = Date.parse(`${endDay}T00:00:00Z`);
+  const out: Point[] = [];
+  for (let i = windowDays; i >= 0; i--) {
+    const day = new Date(end - i * DAY_MS).toISOString().slice(0, 10);
+    out.push({ label: day, value: byDay.get(day) ?? 0 });
+  }
+  return out;
 }
 
-function toRefreshPoints(rows: db.RefreshDayCounts[], key: "checked" | "removed"): Point[] {
-  return rows.map((r) => ({ label: r.day, value: r[key] }));
+/** UTC-day series, zero-filled across the window. */
+function toPoints(rows: db.DayCount[], windowDays: number): Point[] {
+  return fillDays(
+    rows.map((r) => ({ label: r.day, value: r.count })),
+    windowDays,
+    new Date().toISOString().slice(0, 10)
+  );
+}
+
+function toRefreshPoints(rows: db.RefreshDayCounts[], key: "checked" | "removed", windowDays: number): Point[] {
+  return fillDays(
+    rows.map((r) => ({ label: r.day, value: r[key] })),
+    windowDays,
+    new Date().toISOString().slice(0, 10)
+  );
+}
+
+/** Quota is bucketed by Pacific date (YouTube's reset), so its window ends on today's Pacific date. */
+function toQuotaPoints(rows: db.DayCount[], windowDays: number): Point[] {
+  return fillDays(
+    rows.map((r) => ({ label: r.day, value: r.count })),
+    windowDays,
+    pacificDate(new Date())
+  );
 }
 
 function escapeHtml(s: string): string {
@@ -128,12 +166,12 @@ ${range}
 
 <div class="tiles">
   <div class="tile"><span class="n">${data.activeVideos}</span><span class="label">active videos</span></div>
-  <div class="tile"><span class="n">${data.quotaUsedToday} / ${DAILY_QUOTA_CAP}</span><span class="label">YouTube quota today (${quotaPct}%)</span></div>
+  <div class="tile"><span class="n">${data.quotaUsedToday} / ${DAILY_QUOTA_CAP}</span><span class="label">YouTube quota today, Pacific (${quotaPct}%)</span></div>
   <div class="tile"><span class="n">${data.lastUpdated ? escapeHtml(data.lastUpdated) : "—"}</span><span class="label">catalog last updated</span></div>
 </div>
 
-<h2>Videos added (last ${data.windowDays} days)</h2>
-${sparkline(toPoints(data.videosAddedByDay))}
+<h2>Videos added to the catalog (last ${data.windowDays} days)</h2>
+${sparkline(toPoints(data.videosAddedByDay, data.windowDays))}
 
 <h2>Catalog by status</h2>
 ${barChart(Object.entries(data.videosByStatus).map(([label, value]) => ({ label, value })))}
@@ -146,16 +184,16 @@ ${pieChart([
 ])}
 
 <h2>Refresh: videos checked per day (last ${data.windowDays} days)</h2>
-${sparkline(toRefreshPoints(data.refreshActivityByDay, "checked"))}
+${sparkline(toRefreshPoints(data.refreshActivityByDay, "checked", data.windowDays))}
 
 <h2>Refresh: marked unavailable per day (last ${data.windowDays} days)</h2>
-${sparkline(toRefreshPoints(data.refreshActivityByDay, "removed"))}
+${sparkline(toRefreshPoints(data.refreshActivityByDay, "removed", data.windowDays))}
 
-<h2>YouTube quota used per day (last ${data.windowDays} days)</h2>
-${sparkline(toPoints(data.quotaUsedByDay))}
+<h2>YouTube quota used per day (last ${data.windowDays} days, Pacific days)</h2>
+${sparkline(toQuotaPoints(data.quotaUsedByDay, data.windowDays))}
 
 <h2>API traffic (last ${data.windowDays} days)</h2>
-${sparkline(toPoints(data.endpointHitsByDay))}
+${sparkline(toPoints(data.endpointHitsByDay, data.windowDays))}
 
 <h2>Endpoint usage (last ${data.windowDays} days)</h2>
 ${barChart(data.endpointUsage.map((u) => ({ label: u.path, value: u.hits })))}
