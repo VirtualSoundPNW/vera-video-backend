@@ -27,7 +27,7 @@ Routing uses **Hono**; tests run in the real Workers runtime via
 | Endpoint | Purpose |
 |---|---|
 | `GET /catalog` | Full catalog: active videos, newest first. |
-| `GET /catalog?since=<iso8601>` | Delta: only rows changed since the cursor, including removals so clients can prune. |
+| `GET /catalog?since=<iso8601>` | Delta: only rows changed since the cursor, including removals so clients can prune. A video that was active and later rejected (filter change, channel block) comes back with `status: "rejected"`; clients hide anything that isn't `active`. |
 | `GET /stats` | Catalog size and recent crawl history. |
 | `GET /status?key=<STATUS_PAGE_KEY>&days=<7\|30\|90>` | Human-readable dashboard: videos over time, catalog availability (a pie of active vs. refresh-removed), refresh's daily checked/marked-unavailable counts, quota burn, crawl errors, endpoint traffic — each chart has axis scales and gridlines, and `days` (default 30) picks the window. Gated by a secret key; wrong/missing key 404s. |
 | `GET /health` | Liveness. |
@@ -201,6 +201,19 @@ curl "http://localhost:8787/stats"                                        # insp
 the bindings in `wrangler.jsonc` plus the keys in `.dev.vars`). It is
 gitignored; `npm run typecheck` regenerates it. Re-run `npm run cf-typegen`
 after changing bindings.
+
+## CI
+
+Two GitHub Actions workflows in [`.github/workflows`](.github/workflows):
+
+- **CI** (`ci.yml`), on every pull request and push to `main`: installs with `npm ci`
+  on Node 24, regenerates the Worker types and type-checks, then runs the tests inside
+  the real Workers runtime. Placeholder dev vars stand in for secrets, so no real keys
+  are needed.
+- **Deploy** (`deploy.yml`), on every push to `main` or on demand: runs in the protected
+  `production` environment, never runs two deploys at once, re-runs the type check and
+  tests, applies new D1 database migrations, deploys the Worker with Wrangler, then
+  smoke-tests the live `/health` endpoint and fails the run if it doesn't answer.
 
 ## Layout
 

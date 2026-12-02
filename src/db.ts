@@ -290,14 +290,20 @@ export async function fullCatalog(db: D1Database, limit = MAX_PAGE): Promise<Cat
 
 /**
  * Delta: everything touched since `since`, ordered by the cursor column.
- * Includes 'removed' rows so clients can prune, but never 'rejected' ones —
- * those were filtered out and were never visible to clients in the first place.
+ * Includes 'removed' rows so clients can prune. 'rejected' rows are included
+ * only when they changed after first discovery (`updated_at > first_seen`),
+ * which is how a video that was active and later rejected looks (a filter
+ * change, a channel block). Without them, clients that already synced the
+ * video would keep showing it. Rejected at first sight never changes after
+ * insert, so the ~60K filtered-out candidates never reach clients. The app
+ * treats any status other than 'active' as hidden.
  */
 export async function catalogSince(db: D1Database, since: string, limit = MAX_PAGE): Promise<CatalogVideo[]> {
   const { results } = await db
     .prepare(
       `SELECT ${CATALOG_COLUMNS} FROM videos
-        WHERE updated_at > ? AND status IN ('active', 'removed')
+        WHERE updated_at > ?
+          AND (status IN ('active', 'removed') OR (status = 'rejected' AND updated_at > first_seen))
         ORDER BY updated_at ASC
         LIMIT ?`
     )

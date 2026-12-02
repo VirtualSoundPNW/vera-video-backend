@@ -126,6 +126,30 @@ describe("GET /catalog?since= (delta sync)", () => {
     expect(body.videos[0]).toMatchObject({ videoId: "gone", status: "removed" });
   });
 
+  it("includes videos rejected after being active, so clients hide them", async () => {
+    await db.upsertVideos(env.DB, [video("demoted")], "2026-07-01T00:00:00Z");
+    await db.upsertVideos(env.DB, [video("demoted", { status: "rejected", score: -100 })], "2026-07-05T00:00:00Z");
+
+    const body = (await SELF.fetch("https://backend.test/catalog?since=2026-07-03T00:00:00Z").then((r) =>
+      r.json()
+    )) as CatalogResponse;
+
+    expect(body.videos).toHaveLength(1);
+    expect(body.videos[0]).toMatchObject({ videoId: "demoted", status: "rejected" });
+  });
+
+  it("never sends videos rejected at first discovery", async () => {
+    await db.upsertVideos(env.DB, [video("junk", { status: "rejected" })], "2026-07-05T00:00:00Z");
+    // Re-crawled unchanged later: updated_at stays at first_seen.
+    await db.upsertVideos(env.DB, [video("junk", { status: "rejected" })], "2026-07-06T00:00:00Z");
+
+    const body = (await SELF.fetch("https://backend.test/catalog?since=2026-07-03T00:00:00Z").then((r) =>
+      r.json()
+    )) as CatalogResponse;
+
+    expect(body.count).toBe(0);
+  });
+
   it("hands back a cursor that yields an empty delta when nothing changed", async () => {
     await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
 
