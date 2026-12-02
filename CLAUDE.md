@@ -86,8 +86,26 @@ curl "http://localhost:8787/stats"                                        # insp
   1 unit/page vs 100.
 - **`updated_at` is the delta-sync cursor**, and `upsertVideos` only advances it
   when user-visible content actually changed. Bumping it on every crawl would
-  make every client re-download the whole catalog after each run. `last_seen`
-  always moves and is deliberately excluded from that comparison.
+  make every client re-download the whole catalog after each run.
+- **D1 bills rows, not queries: watch rows read and written.** The free plan
+  allows 5M rows read and 100K rows written per day. Every index entry an
+  insert or update touches counts as a written row. So:
+  - Discovery's `upsertVideos` doesn't write a row whose content, status and
+    score are unchanged, which is most of what it fetches. Refresh passes
+    `markChecked: true` because it must always advance `checked_at`.
+    `last_seen` therefore only moves when discovery changes the row.
+  - Hot-path ordering must be index-served. SQLite sorts NULL first in
+    ascending order, so write `ORDER BY col ASC`, never `ORDER BY col IS NOT
+    NULL, col`: no index can serve that expression. Index only the rows a
+    query reads (the partial `idx_videos_active_checked`).
+  - Building a full index on `videos` (~70K rows, mostly `rejected`) writes
+    one row per entry. 0007's `first_seen` index alone caused the Dec 2026
+    usage alert. Prefer partial indexes, and expect a one-day spike when
+    adding any index on `videos`.
+  - Check `npx wrangler d1 insights vera-video --sort-by reads` (or
+    `writes`) after any query change.
+  - Pagination is already keyset (an `updated_at` cursor, see `catalogSince`).
+    Don't introduce `OFFSET`: it reads every skipped row.
 - **Videos are never hard-deleted**; a vanished video becomes `status='removed'`
   so clients can prune. `rejected` rows are kept too, for filter tuning.
 - **"Vanished" includes unplayable, not just absent.** `videos.list` keeps

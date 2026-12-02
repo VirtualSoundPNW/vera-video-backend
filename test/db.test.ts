@@ -48,10 +48,35 @@ describe("upsertVideos", () => {
     expect((await readVideo("a")).first_seen).toBe("2026-07-01T00:00:00Z");
   });
 
-  it("always advances last_seen", async () => {
+  // D1 bills every row written. Discovery mostly re-fetches videos it already
+  // has, so an unchanged row is left untouched instead of rewritten.
+  it("does not write an unchanged row", async () => {
     await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
     await db.upsertVideos(env.DB, [video("a")], "2026-07-09T00:00:00Z");
-    expect((await readVideo("a")).last_seen).toBe("2026-07-09T00:00:00Z");
+    const row = await readVideo("a");
+    expect(row.last_seen).toBe("2026-07-01T00:00:00Z");
+    expect(row.checked_at).toBe("2026-07-01T00:00:00Z");
+  });
+
+  it("writes a row whose content, status or score changed", async () => {
+    await db.upsertVideos(env.DB, [video("t"), video("s"), video("n")], "2026-07-01T00:00:00Z");
+    await db.upsertVideos(
+      env.DB,
+      [video("t", { title: "Retitled" }), video("s", { status: "rejected" }), video("n", { score: 9 })],
+      "2026-07-09T00:00:00Z"
+    );
+    for (const id of ["t", "s", "n"]) expect((await readVideo(id)).last_seen).toBe("2026-07-09T00:00:00Z");
+    // A score change alone is server-side bookkeeping: written, but not sent to clients.
+    expect((await readVideo("n")).updated_at).toBe("2026-07-01T00:00:00Z");
+  });
+
+  it("with markChecked, always advances last_seen and checked_at (refresh)", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-09T00:00:00Z", { markChecked: true });
+    const row = await readVideo("a");
+    expect(row.last_seen).toBe("2026-07-09T00:00:00Z");
+    expect(row.checked_at).toBe("2026-07-09T00:00:00Z");
+    expect(row.updated_at).toBe("2026-07-01T00:00:00Z");
   });
 
   // The delta-sync contract: re-crawling unchanged videos must not churn
@@ -252,6 +277,39 @@ describe("stalestVideoIds", () => {
       "2026-07-01T00:00:00Z"
     );
     expect(await db.stalestVideoIds(env.DB, 2)).toHaveLength(2);
+  });
+
+  it("returns the oldest check first after the never-checked ones", async () => {
+    await db.upsertVideos(env.DB, [video("mid")], "2026-07-05T00:00:00Z");
+    await db.upsertVideos(env.DB, [video("old")], "2026-07-01T00:00:00Z");
+    await db.upsertVideos(env.DB, [video("new")], "2026-07-09T00:00:00Z");
+    await db.upsertVideos(env.DB, [video("never")], "2026-07-09T00:00:00Z");
+    await env.DB.prepare("UPDATE videos SET checked_at = NULL WHERE video_id = 'never'").run();
+    expect(await db.stalestVideoIds(env.DB, 10)).toEqual(["never", "old", "mid", "new"]);
+  });
+
+  // Refresh runs hourly; a full scan of the active catalog here was the
+  // largest D1 read in the system.
+  it("reads the active-only index in order, without sorting", async () => {
+    const { results } = await env.DB.prepare(
+      `EXPLAIN QUERY PLAN SELECT video_id FROM videos INDEXED BY idx_videos_active_checked
+        WHERE status = 'active' ORDER BY checked_at ASC LIMIT 30`
+    ).all<{ detail: string }>();
+    const plan = results.map((r) => r.detail).join(" | ");
+    expect(plan).toContain("idx_videos_active_checked");
+    expect(plan).not.toContain("TEMP B-TREE");
+  });
+});
+
+describe("source rotation — index use", () => {
+  it.each([
+    `SELECT id FROM sources WHERE enabled = 1 AND kind = 'channel_uploads' AND id NOT IN (1) ORDER BY last_crawled_at ASC LIMIT 1`,
+    `SELECT id FROM sources WHERE enabled = 1 AND kind = 'search' AND (last_crawled_at IS NULL OR last_crawled_at < '2026-07-01') ORDER BY last_crawled_at ASC LIMIT 1`,
+  ])("orders by index: %s", async (sql) => {
+    const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<{ detail: string }>();
+    const plan = results.map((r) => r.detail).join(" | ");
+    expect(plan).toContain("idx_sources_kind_rotation");
+    expect(plan).not.toContain("TEMP B-TREE");
   });
 });
 

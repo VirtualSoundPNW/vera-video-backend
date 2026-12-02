@@ -48,7 +48,8 @@ class SourceConfigError extends Error {}
 async function scoreAndStore(
   env: Env,
   videos: VideoDetails[],
-  at: string
+  at: string,
+  { markChecked }: { markChecked: boolean }
 ): Promise<{ kept: number; rejected: number; added: number; removed: number }> {
   const { relevanceThreshold } = config(env);
   const videoIds = videos.map((v) => v.videoId);
@@ -99,7 +100,7 @@ async function scoreAndStore(
     videos.filter((v) => v.channelId).map((v) => ({ channelId: v.channelId, title: v.channelTitle })),
     at
   );
-  await db.upsertVideos(env.DB, rows, at);
+  await db.upsertVideos(env.DB, rows, at, { markChecked });
 
   const added = videoIds.filter((id) => !known.has(id)).length;
   return { kept, rejected, added, removed };
@@ -147,7 +148,9 @@ async function crawlOneSource(
     if (page.videoIds.length > 0) {
       result.apiUnits += QUOTA_COST.videos;
       const videos = await fetchVideoDetails(page.videoIds, env.YOUTUBE_API_KEY);
-      Object.assign(result, await scoreAndStore(env, videos, at));
+      // Most of what discovery fetches is already stored unchanged; those
+      // rows are skipped rather than rewritten (see upsertVideos).
+      Object.assign(result, await scoreAndStore(env, videos, at, { markChecked: false }));
     }
 
     // A null nextPageToken means we reached the end; storing null restarts this
@@ -308,7 +311,9 @@ export async function runRefresh(env: Env): Promise<db.CrawlResult> {
 
       const playable = videos.filter((v) => isPlayable(v));
       if (playable.length > 0) {
-        const counts = await scoreAndStore(env, playable, at);
+        // Refresh's whole job is checking these, so checked_at must move
+        // even when nothing else changed.
+        const counts = await scoreAndStore(env, playable, at, { markChecked: true });
         result.kept = counts.kept;
         result.rejected = counts.rejected;
       }
