@@ -122,7 +122,9 @@ The Vera Project operates two venues, both accepted here: the venue itself,
 and **Black Lodge** (Eastlake Ave, Seattle). Both names are noisy — "Vera"
 competes with the Vera Rubin Observatory, Vera Wang, aloe vera, the ITV
 series, and a radio-astronomy program also called "the VERA project"; "Black
-Lodge" competes with Twin Peaks, its dominant sense on YouTube. `src/filter.ts`
+Lodge" competes with Twin Peaks, the Black Lodge Singers (a powwow drum group),
+Crow Nation handgame teams, and an Anthrax song, each handled as a
+disambiguation (one-word "BlackLodge" needs Seattle/Eastlake context). `src/filter.ts`
 scores candidates and keeps those at or above `RELEVANCE_THRESHOLD`. Precedence:
 
 1. **manual override** (`overrides` table) — always wins

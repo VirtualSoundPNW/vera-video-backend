@@ -22,7 +22,7 @@ Findings are ranked by severity. Each one has a location, the failure and a sugg
 | 2 | **Fixed.** Delta pages extend to the end of their last timestamp's group and report `hasMore`. The cursor stays a plain timestamp, so the current app keeps working unchanged. |
 | 3 | **Fixed.** `scoreAndStore` stores a relevant but unplayable video as `removed`. |
 | 4 | **Fixed.** An unset or empty key locks the page, and the comparison is constant-time. Tests pin a key in `vitest.config.ts`. |
-| 5 | **Fixed.** Run-together forms match inside tokens. **Follow-up:** rescue rows still stuck as `rejected` (query in the PR). |
+| 5 | **Fixed, then corrected against production data.** `veraproject` matches inside tokens. The first version treated one-word `blacklodge` as decisive too. Checked against production, that turned out to be mostly the Black Lodge Singers (a powwow drum group): only 4 of 40 matching rejected rows were the venue. So it is now a weak signal that needs Seattle/Eastlake context, and `#BlackLodgeSeattle` stays decisive. The same check showed about 400 active non-venue Black Lodge videos (powwow, Crow handgames, Twin Peaks hashtags). These are now handled by new disambiguations plus 11 channel blocks in migration 0009. 0009 also rescues the 2 stuck venue videos and queues every Black Lodge row for re-scoring. |
 | 6 | **Fixed.** A 400 on a resumed page resets the token. 4xx streaks disable a source after 10 failures, tracked in the new `consecutive_failures` column. |
 | 7 | **Fixed.** Unknown paths share one `(other)` bucket, and the write runs in `waitUntil`. |
 | 8 | **Fixed.** The ETag comes from `catalogVersion`, one index seek. |

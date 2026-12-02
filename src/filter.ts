@@ -38,13 +38,26 @@ export interface Decision {
 
 /**
  * Decisive: either venue's actual name, however it is punctuated or hashtagged.
- * The run-together forms match anywhere inside a token, because hashtags glue
- * extra words on: #TheVeraProject, #VeraProjectSeattle and #BlackLodgeSeattle
- * each normalize to a single word. Plain "vera" keeps its word boundaries:
- * matching it inside tokens would pull in primavera, veracruz and friends.
+ * "veraproject" matches anywhere inside a token, because hashtags glue extra
+ * words on: #TheVeraProject and #VeraProjectSeattle each normalize to a single
+ * word. Plain "vera" keeps its word boundaries: matching it inside tokens
+ * would pull in primavera, veracruz and friends. Run-together "blacklodge" is
+ * decisive only when the city or street is glued on too (#BlackLodgeSeattle);
+ * on its own it is a weak signal (see WEAK_POSITIVE).
  */
-const STRONG_POSITIVE = [/\bvera project\b/, /veraproject/, /\bblack lodge\b/, /blacklodge/];
+const STRONG_POSITIVE = [/\bvera project\b/, /veraproject/, /\bblack lodge\b/, /blacklodge(seattle|eastlake)/];
 const STRONG_POSITIVE_SCORE = 5;
+
+/**
+ * "BlackLodge" written as one word is mostly *not* the venue on YouTube: it is
+ * how the Black Lodge Singers (a Blackfeet powwow drum from White Swan, WA)
+ * are usually tagged, and the name of unrelated bands. Checked against
+ * production on 2026-12-01: of 40 stuck-rejected rows that used it, 4 were the
+ * venue. So it only counts when venue context (Seattle, Eastlake, …) pushes
+ * it over the threshold, and only when no decisive name already matched.
+ */
+const WEAK_POSITIVE = [/blacklodge/];
+const WEAK_POSITIVE_SCORE = 2;
 
 /**
  * Supporting context. Only counted when one of the venue names appears at
@@ -88,9 +101,36 @@ const STRONG_NEGATIVE = [
   /\bitv\b/,
   /\bbrenda blethyn\b/,
   // "Black Lodge" collides with Twin Peaks, where it is the dominant sense.
+  // The run-together forms catch hashtags (#twinpeaks, #davidlynch).
   /\btwin peaks\b/,
+  /twinpeaks/,
   /\bred room\b/,
   /\blaura palmer\b/,
+  /\b(agent|dale) cooper\b/,
+  /\bdavid lynch\b/,
+  /davidlynch/,
+  /\bfire walk with me\b/,
+  // The Black Lodge Singers, a Blackfeet powwow drum group, plus powwow
+  // vocabulary generally. Production had ~330 such videos active on
+  // 2026-12-01, all let in by the bare phrase "black lodge".
+  /\bblack ?lodge singers\b/,
+  /\bpow ?wows?\b/,
+  /\bpowwows?\b/,
+  /\binter ?tribal\b/,
+  /\bgrand entry\b/,
+  /\bround dance\b/,
+  /\bcrow hop/,
+  /\bjingle dress\b/,
+  /\bfancy (shawl|feather)\b/,
+  /\bgrass dance\b/,
+  /\bcontest song\b/,
+  /\bdrum (contest|group)\b/,
+  /\bblackfeet\b/,
+  // Crow Nation handgame tournaments (Black Lodge is a Crow district),
+  // Anthrax's song "Black Lodge", and occult talk about "the Black Lodge".
+  /\bhand ?games?\b/,
+  /\banthrax\b/,
+  /\boccult\b/,
 ];
 const STRONG_NEGATIVE_SCORE = -6;
 
@@ -123,13 +163,19 @@ export function scoreCandidate(candidate: Candidate): { score: number; reason: s
   const notes: string[] = [];
   let score = 0;
 
-  if (!VERA.test(text) && !STRONG_POSITIVE.some((re) => re.test(text))) {
+  const nameMatch = STRONG_POSITIVE.some((re) => re.test(text));
+  const weakNameMatch = !nameMatch && WEAK_POSITIVE.some((re) => re.test(text));
+
+  if (!VERA.test(text) && !nameMatch && !weakNameMatch) {
     return { score: NO_MENTION_SCORE, reason: "no mention of vera or black lodge" };
   }
 
-  if (STRONG_POSITIVE.some((re) => re.test(text))) {
+  if (nameMatch) {
     score += STRONG_POSITIVE_SCORE;
     notes.push("name match");
+  } else if (weakNameMatch) {
+    score += WEAK_POSITIVE_SCORE;
+    notes.push("weak name match");
   }
 
   const contextHits = CONTEXT_TERMS.filter((re) => re.test(text)).length;
