@@ -1,0 +1,23 @@
+# Why each Dependabot ignore (and upper-bounded override) exists, and what
+# clears it. Checked daily by git-mgr; format in its README, "Dependency holds".
+
+holds:
+  - id: vitest-5
+    ignores: vitest
+    update_type: semver-major
+    branches: auto
+    reason: >-
+      @cloudflare/vitest-pool-workers (0.23.0, latest as of 2026-12-02) peers on
+      vitest ^4.1.0, so npm ci fails with ERESOLVE on vitest 5. The test suite
+      runs inside the Workers runtime through that pool; there is no other
+      runner to switch to.
+    refs: [32]
+    clear_when:
+      peer_supports: { package: "@cloudflare/vitest-pool-workers", peer: vitest }
+    prerequisites:
+      - { package: "@cloudflare/vitest-pool-workers", at_least: from_condition }
+    action: |
+      Bump @cloudflare/vitest-pool-workers first, then vitest. Check its
+      changelog for config changes (0.18 replaced defineWorkersConfig with the
+      cloudflareTest() plugin; see CLAUDE.md), then run npm test and
+      npm run typecheck.
