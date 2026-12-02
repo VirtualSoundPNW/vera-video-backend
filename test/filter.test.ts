@@ -41,13 +41,21 @@ describe("scoreCandidate — keeps genuine Vera Project material", () => {
 
   // Hashtags glue words on; each of these normalizes to one token that the
   // word-bounded patterns missed, so they scored as "no mention" (-10).
-  it.each(["#TheVeraProject", "#VeraProjectSeattle", "#BlackLodgeSeattle", "#blacklodge"])(
+  it.each(["#TheVeraProject", "#VeraProjectSeattle", "#BlackLodgeSeattle"])(
     "keeps the run-together hashtag %s",
     (tag) => {
       const decision = evaluate(candidate({ title: "full set", description: tag }), neutral);
       expect(decision.keep).toBe(true);
     }
   );
+
+  // One-word "BlackLodge" is mostly the Black Lodge Singers or other bands,
+  // so on its own it is not enough; with Seattle context it is.
+  it("keeps one-word BlackLodge only with venue context", () => {
+    expect(evaluate(candidate({ title: "Melancholy Club - Live at The BlackLodge in Seattle" }), neutral).keep).toBe(true);
+    expect(evaluate(candidate({ title: "full set", description: "#blacklodge" }), neutral).keep).toBe(false);
+    expect(evaluate(candidate({ title: "BLACKLODGE (live in Belgium 13.12.2012)" }), neutral).keep).toBe(false);
+  });
 
   it("still ignores words that merely contain 'vera'", () => {
     expect(scoreCandidate(candidate({ title: "Primavera Sound 2026 full set" })).score).toBeLessThan(THRESHOLD);
@@ -181,5 +189,32 @@ describe("threshold is tunable", () => {
     const contextOnly = candidate({ title: "Band live at Vera", description: "All ages, Seattle" });
     expect(evaluate(contextOnly, { ...neutral, threshold: 3 }).keep).toBe(true);
     expect(evaluate(contextOnly, { ...neutral, threshold: 5 }).keep).toBe(false);
+  });
+});
+
+describe("scoreCandidate — Black Lodge senses that aren't the venue", () => {
+  // Each of these was active in production on 2026-12-01.
+  it.each([
+    ["Black Lodge Singers - Crow Hop", ""],
+    ["Black Lodge @ Shakopee powwow 2026 SNL contest song", ""],
+    ["Black Lodge Champion Song at Hinckley Powwow 2026", ""],
+    ["Blacklodge Singers Live @ Shakopee 2025", ""],
+    ["Black Lodge Saturday Contest @ UW Powwow 2014", ""],
+    ["Jr Handgames 2026 Game 19 Black Lodge vs Northern Cheyenne", ""],
+    ["Lost in the Black Lodge", "#twinpeaks #davidlynch #foundfootage"],
+    ["Black Lodge Agent Cooper FWWM", ""],
+    ['John Bush "Black Lodge" Anthrax Cover Live', ""],
+    ["Dark Magick of the Black Lodge revealed", "#occult"],
+  ])("rejects %s", (title, description) => {
+    expect(evaluate(candidate({ title, description }), neutral).keep).toBe(false);
+  });
+
+  // Real venue uploads often say nothing but "Black Lodge" and a date.
+  it.each([
+    "Suture And Sew | Live at Black Lodge 8-17-25",
+    "smush @ The Black Lodge (+ An Exclusive Interview)",
+    "Miriam Hacksaw @ Black Lodge 7.12.2026",
+  ])("still keeps the bare venue upload %s", (title) => {
+    expect(evaluate(candidate({ title }), neutral).keep).toBe(true);
   });
 });

@@ -155,12 +155,24 @@ The Vera Project operates two venues, both accepted by the filter: the venue
 itself, and **Black Lodge** (Eastlake Ave, Seattle — reopened by Vera in 2021).
 Both names are overloaded. "Vera" collides with Vera Rubin Observatory, Vera
 Wang, aloe vera, the ITV series, and a radio-astronomy program *also* called
-"the VERA project". "Black Lodge" collides with Twin Peaks, where it's the
-dominant sense of the phrase on YouTube. `src/filter.ts` scores candidates;
+"the VERA project". "Black Lodge" collides with Twin Peaks, the **Black Lodge
+Singers** (a Blackfeet powwow drum group), the Black Lodge district's teams in
+Crow Nation handgame tournaments, and Anthrax's song of that name. One-word
+"BlackLodge" is mostly the drum group, so it only counts as a weak signal that
+needs Seattle/Eastlake context. Real venue uploads are often titled just
+"Band @ Black Lodge 7.12.26", so the spaced name stays decisive and the other
+senses are handled with disambiguations and, where a channel posts nothing
+but bare titles, channel blocks (`migrations/0009`). Watch for this with
+**auto-promotion**: a channel whose off-topic videos pass on a name match gets
+promoted to a source and its whole upload history gets mined, so one filter
+gap turns into hundreds of rows. `src/filter.ts` scores candidates;
 precedence is **override → channel policy → keyword score**. The weights are
 a starting point, not truth — `crawl_log` and `GET /stats` exist to tune them
 against real results. `test/filter.test.ts` pins the specific disambiguations
 for both venues; keep adding cases there rather than tweaking weights blind.
+Before changing a rule, run the active catalog through the old and new
+filter offline and diff the decisions. That is how the Black Lodge problem
+was sized: 402 of 6,147 active videos, none of them Vera-side.
 
 ## Toolchain gotchas
 
