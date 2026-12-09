@@ -16,8 +16,9 @@ search instantly against a local copy of the catalog.
 
 ## Stack
 
-TypeScript on **Cloudflare Workers**, with **D1** (SQLite) for the catalog and
-**Cron Triggers** for scheduling. The workload is a periodic job plus a
+TypeScript on **Cloudflare Workers**, with **D1** (SQLite) for the catalog,
+**KV** for prebuilt full-catalog responses, and **Cron Triggers** for
+scheduling. The workload is a periodic job plus a
 read-only endpoint, so there is no server to run and it fits in the free tier.
 Routing uses **Hono**; tests run in the real Workers runtime via
 `@cloudflare/vitest-pool-workers`.
@@ -174,8 +175,10 @@ INSERT OR IGNORE INTO sources (kind, value, label)
 ```bash
 npm install
 
-# 1. Create the database, then put the printed id into wrangler.jsonc.
+# 1. Create the database and the catalog-snapshot KV namespace, then put
+#    the printed ids into wrangler.jsonc.
 npx wrangler d1 create vera-video
+npx wrangler kv namespace create vera-video-catalog-snapshots
 
 # 2. Apply the schema.
 npm run db:migrate:local     # local
@@ -240,6 +243,7 @@ Two GitHub Actions workflows in [`.github/workflows`](.github/workflows):
 | `src/db.ts` | D1 queries |
 | `src/charts.ts` | Dependency-free inline SVG charts |
 | `src/status.ts` | Data gathering and HTML for `GET /status` |
+| `src/snapshot.ts` | Prebuilt full-catalog responses in KV |
 | `migrations/` | D1 schema |
 
 ## License

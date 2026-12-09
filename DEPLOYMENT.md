@@ -49,6 +49,14 @@ Copy the printed `database_id` into `wrangler.jsonc`, replacing
 **Commit this.** A D1 database id is an identifier, not a secret — it is useless
 without account credentials, and CI needs it in the repo to deploy.
 
+Then create the KV namespace that holds prebuilt full-catalog responses (see
+`src/snapshot.ts`), and put its printed `id` in the `CATALOG_SNAPSHOTS` entry of
+`kv_namespaces` in `wrangler.jsonc`. It is an identifier too; commit it.
+
+```bash
+npx wrangler kv namespace create vera-video-catalog-snapshots
+```
+
 ### 1.3 Apply the schema
 
 ```bash
@@ -170,6 +178,7 @@ Cloudflare Workers** (template), then **add one permission**:
 |---|---|---|
 | Account | Workers Scripts | Edit |
 | Account | D1 | Edit  ← *add this; the template omits it* |
+| Account | Workers KV Storage | Edit  ← *in the template; keep it, for the `CATALOG_SNAPSHOTS` binding* |
 | Account | Account Settings | Read |
 | User | User Details | Read |
 
@@ -296,7 +305,9 @@ main reason to keep migrations additive.
 ## Costs
 
 Free tier covers this comfortably: Workers 100k requests/day, D1 5 GB storage
-and 5M row reads/day. Discovery and refresh each run hourly, 48 invocations/day
+and 5M row reads/day, KV 100k reads and 1,000 writes/day. A full catalog sync
+reads one KV value; the cron jobs write a new snapshot only when the catalog
+version changes (and renew it every 12 hours), at most 48 writes/day. Discovery and refresh each run hourly, 48 invocations/day
 in all — nowhere near the Workers or D1 caps. The YouTube quota (~2,600 of
 10,000 units/day at the defaults, ~26%) is the tightest budget by far. Any
 increase to discovery cadence, page depth, source count, or

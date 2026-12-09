@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import * as db from "./db";
 import { jobForCron, runDiscovery, runRefresh } from "./crawler";
+import { buildFullCatalogBody, publishCatalogSnapshot, snapshotFor } from "./snapshot";
 import { gatherStatusData, parseWindowDays, renderStatusPage } from "./status";
 import type { CatalogResponse } from "./types";
 
@@ -92,13 +93,11 @@ app.get("/catalog", async (c) => {
     });
   }
 
-  let body: CatalogResponse;
-  let etag: string;
   if (since) {
     // A delta's cursor is the last row's updated_at, so the next request
     // resumes exactly where this page stopped.
     const page = await db.catalogSince(c.env.DB, since);
-    body = {
+    const body: CatalogResponse = {
       generatedAt: new Date().toISOString(),
       cursor: page.cursor,
       delta: true,
@@ -106,23 +105,23 @@ app.get("/catalog", async (c) => {
       count: page.videos.length,
       videos: page.videos,
     };
-    etag = etagFor(version);
-  } else {
-    // A full catalog's cursor is the catalog version read with the rows, so
-    // the next delta covers everything since this snapshot.
-    const full = await db.fullCatalog(c.env.DB);
-    body = {
-      generatedAt: new Date().toISOString(),
-      cursor: full.version,
-      delta: false,
-      hasMore: false,
-      count: full.videos.length,
-      videos: full.videos,
-    };
-    etag = etagFor(full.version);
+    return c.json(body, 200, { ETag: etagFor(version), "Cache-Control": CATALOG_CACHE_CONTROL });
   }
 
-  return c.json(body, 200, { ETag: etag, "Cache-Control": CATALOG_CACHE_CONTROL });
+  // Full catalog: stream the snapshot the cron jobs published for exactly
+  // this version (see src/snapshot.ts). Without one, build it from D1.
+  const headers = { "Content-Type": "application/json", "Cache-Control": CATALOG_CACHE_CONTROL };
+  if (version) {
+    try {
+      const snapshot = await snapshotFor(c.env.CATALOG_SNAPSHOTS, version);
+      if (snapshot) return c.body(snapshot, 200, { ...headers, ETag: etagFor(version) });
+    } catch (error) {
+      // KV trouble must not take the catalog down; D1 can still answer.
+      console.error("catalog snapshot read failed", error);
+    }
+  }
+  const built = await buildFullCatalogBody(c.env.DB);
+  return c.body(built.body, 200, { ...headers, ETag: etagFor(built.version) });
 });
 
 /**
@@ -198,5 +197,14 @@ export default {
     const job = jobForCron(controller.cron);
     const result = await (job === "refresh" ? runRefresh(env) : runDiscovery(env));
     console.log(`${job} complete`, result);
+
+    // The jobs are the catalog's only regular writers, so publish its
+    // snapshot right after them. A failure here only means full syncs build
+    // from D1 until the next run; it must not mark the crawl itself failed.
+    try {
+      if (await publishCatalogSnapshot(env)) console.log("published catalog snapshot");
+    } catch (error) {
+      console.error("catalog snapshot publish failed", error);
+    }
   },
 } satisfies ExportedHandler<Env>;

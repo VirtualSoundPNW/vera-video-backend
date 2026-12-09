@@ -48,6 +48,7 @@ curl "http://localhost:8787/stats?key=$STATUS_PAGE_KEY"                   # insp
 | `src/env.ts` | Var parsing (`Env` itself is ambient — see below) |
 | `src/charts.ts` | Dependency-free inline SVG chart helpers |
 | `src/status.ts` | Data gathering + HTML for `GET /status` |
+| `src/snapshot.ts` | Full-catalog responses prebuilt into KV by the crons |
 | `src/time.ts` | Pacific-time helpers: YouTube's quota day starts at midnight Pacific |
 | `migrations/` | D1 schema |
 
@@ -150,6 +151,16 @@ curl "http://localhost:8787/stats?key=$STATUS_PAGE_KEY"                   # insp
   `catalogVersion` (MAX `updated_at` over delta-visible rows, one index
   seek), not a count. Every client-visible change bumps some row's
   `updated_at`; first-sight rejects don't, so they leave the ETag alone.
+- **A full `GET /catalog` streams a snapshot from KV**, keyed by catalog
+  version (`src/snapshot.ts`). Building it from D1 is ~5.6K rows read and
+  ~45 ms of CPU for ~3 MB of JSON (measured with `wrangler tail`), so the
+  cron jobs build it once per version, right after they run, and requests
+  pass the stored bytes through. A request only gets the snapshot for the
+  *live* version; without one (e.g. just after a data migration, until the
+  next cron run) it builds from D1 as before. Requests never write to KV:
+  the free plan allows 1,000 writes/day, and a request path that wrote
+  could be driven to use them up. Change the response shape in
+  `buildFullCatalogBody`, which both paths share.
 - **Deltas read through the partial index `idx_videos_delta`** (migration
   0011), whose WHERE clause is `DELTA_ROWS` in `db.ts`, verbatim. SQLite
   only uses a partial index when the query repeats its condition, so change
