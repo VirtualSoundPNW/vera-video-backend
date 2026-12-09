@@ -82,13 +82,18 @@ Two cron schedules, dispatched by `controller.cron` in `src/index.ts`:
   **auto-promoted** into a `channel_uploads` source, so its whole backlog
   gets mined at 1 unit/page instead of waiting to resurface in 100-unit
   searches. Its `channels.policy` stays `neutral` — the filter still judges
-  every upload; only manual `allow` promotion skips scoring. A channel whose
-  backlog is exhausted stays in the rotation: its page token resets to page
-  1, so each later visit is a cheap ~2-unit check for new uploads. With ~200
-  channel sources and ~3 channel fills on each of the 24 daily runs (~72
-  visits/day), every channel gets re-checked roughly every three days.
+  every upload; only manual `allow` promotion skips scoring. Every source
+  (search or channel) walks its backlog page by page once; when it reaches
+  the last page it is marked backfilled (`sources.backfilled_at`), and from
+  then on each visit fetches page 1 only, which is where new uploads appear
+  (uploads playlists and `order=date` searches list the newest first). With
+  ~250 channel sources and ~3 channel fills on each of the 24 daily runs (~72
+  visits/day), every backfilled channel is checked for new uploads roughly
+  every three to four days.
 - **Refresh** (`45 * * * *`, hourly) — re-checks the `REFRESH_BATCH_SIZE`
-  (default 30) stalest active videos in one `videos.list` call (1 unit):
+  (default 30) stalest active videos, plus the 10 stalest `removed` ones (so
+  a video whose owner re-enables embedding comes back), in one `videos.list`
+  call (1 unit):
   updates metadata, re-applies the filter so rule changes reach existing rows,
   and marks a video `removed` if it's either gone (absent from the response —
   deleted or fully private) or still returned but unplayable in the app's

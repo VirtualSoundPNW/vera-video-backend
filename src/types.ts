@@ -45,6 +45,8 @@ export interface SourceRow {
   enabled: number;
   page_token: string | null;
   last_crawled_at: string | null;
+  /** When the source first reached its last page; from then on only page 1 is crawled. */
+  backfilled_at: string | null;
 }
 
 /** The catalog entry shape served to the Android app. */
