@@ -743,6 +743,22 @@ describe("runDiscovery — source failures", () => {
     expect(row).toEqual({ consecutive_failures: 10, enabled: 0 });
   });
 
+  it("gives a source re-enabled by hand a fresh failure streak", async () => {
+    const source = await seedChannelSource();
+    await env.DB.prepare("UPDATE sources SET consecutive_failures = 10, enabled = 0 WHERE id = ?").bind(source!.id).run();
+
+    // The operator re-enables it (e.g. from a migration).
+    await env.DB.prepare("UPDATE sources SET enabled = 1 WHERE id = ?").bind(source!.id).run();
+    stubYouTube({ fail: { path: "playlistItems", status: 404, reason: "playlistNotFound" } });
+    await runDiscovery(env);
+
+    // One failure is one failure, not an instant re-disable.
+    const row = await env.DB.prepare("SELECT consecutive_failures, enabled FROM sources WHERE id = ?")
+      .bind(source!.id)
+      .first<any>();
+    expect(row).toEqual({ consecutive_failures: 1, enabled: 1 });
+  });
+
   it("does not count server errors against the source", async () => {
     const source = await seedChannelSource();
     vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503 })));
@@ -789,6 +805,24 @@ describe("runDiscovery — source failures", () => {
     const [input, init] = fetchMock.mock.calls[0]!;
     expect(new URL(String(input)).searchParams.has("key")).toBe(false);
     expect(new Headers(init?.headers).get("X-Goog-Api-Key")).toBe(env.YOUTUBE_API_KEY);
+  });
+});
+
+describe("runRefresh — scoring lookups", () => {
+  it("neither records channels nor counts additions, since every video is already stored", async () => {
+    await env.DB.prepare(
+      `INSERT INTO videos (video_id, title, channel_id, published_at, status, first_seen, last_seen, updated_at)
+       VALUES ('v1', 'The Vera Project set', 'UCunrecorded', '2026-01-01T00:00:00Z', 'active',
+         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+    ).run();
+    stubYouTube({ videos: [{ id: "v1", title: "The Vera Project set", channelId: "UCunrecorded" }] });
+
+    const result = await runRefresh(env);
+
+    expect(result.added).toBe(0);
+    expect(result.kept).toBe(1);
+    const channels = await env.DB.prepare("SELECT COUNT(*) AS n FROM channels").first<{ n: number }>();
+    expect(channels!.n).toBe(0);
   });
 });
 

@@ -120,7 +120,45 @@ export function isRegionBlocked(
   return false;
 }
 
-async function call(path: string, params: Record<string, string>, apiKey: string): Promise<any> {
+/**
+ * The parts of the API's responses this client reads. Everything is optional
+ * and loosely typed (unknown where the value is used as an id): the response
+ * is external input, so each field is checked where it is used.
+ */
+interface ListResponse<Item> {
+  items?: Item[];
+  nextPageToken?: string;
+}
+interface SearchItem {
+  id?: { videoId?: unknown };
+}
+interface PlaylistItem {
+  contentDetails?: { videoId?: unknown };
+}
+interface VideoItem {
+  id?: unknown;
+  snippet?: {
+    title?: string;
+    description?: string;
+    channelId?: string;
+    channelTitle?: string;
+    publishedAt?: string;
+    thumbnails?: Record<string, { url?: string }>;
+    tags?: unknown;
+  };
+  contentDetails?: {
+    duration?: string;
+    contentRating?: { ytRating?: string };
+    regionRestriction?: { allowed?: unknown; blocked?: unknown };
+  };
+  status?: { embeddable?: boolean; privacyStatus?: string; uploadStatus?: string };
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+async function call<Body>(path: string, params: Record<string, string>, apiKey: string): Promise<Body> {
   const url = new URL(`${API}/${path}`);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
 
@@ -135,7 +173,7 @@ async function call(path: string, params: Record<string, string>, apiKey: string
     const body = await res.text();
     throw new YouTubeError(`youtube ${path} failed: ${res.status}`, res.status, body.slice(0, 500));
   }
-  return res.json();
+  return res.json<Body>();
 }
 
 /**
@@ -171,7 +209,7 @@ export async function searchPage(
   maxResults: number,
   apiKey: string
 ): Promise<Page> {
-  const data = await call(
+  const data = await call<ListResponse<SearchItem>>(
     "search",
     {
       part: "id",
@@ -184,10 +222,7 @@ export async function searchPage(
     apiKey
   );
 
-  const videoIds: string[] = (data.items ?? [])
-    .map((i: any) => i.id?.videoId)
-    .filter((id: unknown): id is string => typeof id === "string");
-
+  const videoIds = (data.items ?? []).map((i) => i.id?.videoId).filter(isString);
   return { videoIds, nextPageToken: data.nextPageToken ?? null };
 }
 
@@ -198,7 +233,7 @@ export async function playlistPage(
   maxResults: number,
   apiKey: string
 ): Promise<Page> {
-  const data = await call(
+  const data = await call<ListResponse<PlaylistItem>>(
     "playlistItems",
     {
       part: "contentDetails",
@@ -209,10 +244,7 @@ export async function playlistPage(
     apiKey
   );
 
-  const videoIds: string[] = (data.items ?? [])
-    .map((i: any) => i.contentDetails?.videoId)
-    .filter((id: unknown): id is string => typeof id === "string");
-
+  const videoIds = (data.items ?? []).map((i) => i.contentDetails?.videoId).filter(isString);
   return { videoIds, nextPageToken: data.nextPageToken ?? null };
 }
 
@@ -224,13 +256,19 @@ export async function fetchVideoDetails(videoIds: string[], apiKey: string): Pro
   if (videoIds.length === 0) return [];
   if (videoIds.length > 50) throw new Error("fetchVideoDetails accepts at most 50 ids per call");
 
-  const data = await call("videos", { part: "snippet,contentDetails,status", id: videoIds.join(",") }, apiKey);
+  const data = await call<ListResponse<VideoItem>>(
+    "videos",
+    { part: "snippet,contentDetails,status", id: videoIds.join(",") },
+    apiKey
+  );
 
-  return (data.items ?? []).map((item: any) => {
+  // An item without a string id can't be matched to anything; drop it.
+  return (data.items ?? []).flatMap((item): VideoDetails[] => {
+    if (!isString(item.id)) return [];
     const snippet = item.snippet ?? {};
     const status = item.status ?? {};
     const contentDetails = item.contentDetails ?? {};
-    return {
+    return [{
       videoId: item.id,
       title: snippet.title ?? "",
       description: snippet.description ?? "",
@@ -238,13 +276,13 @@ export async function fetchVideoDetails(videoIds: string[], apiKey: string): Pro
       channelTitle: snippet.channelTitle ?? "",
       publishedAt: snippet.publishedAt ?? new Date(0).toISOString(),
       thumbnailUrl: bestThumbnail(snippet.thumbnails),
-      tags: Array.isArray(snippet.tags) ? snippet.tags : [],
+      tags: Array.isArray(snippet.tags) ? snippet.tags.filter(isString) : [],
       durationSeconds: contentDetails.duration ? parseDuration(contentDetails.duration) : null,
       embeddable: status.embeddable ?? true,
       privacyStatus: status.privacyStatus ?? "public",
       uploadStatus: status.uploadStatus ?? "processed",
       ageRestricted: contentDetails.contentRating?.ytRating === "ytAgeRestricted",
       regionBlocked: isRegionBlocked(contentDetails.regionRestriction),
-    };
+    }];
   });
 }

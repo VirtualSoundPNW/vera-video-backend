@@ -143,9 +143,11 @@ describe("hot-path query plans", () => {
 
   it("per-batch lookups: primary keys", async () => {
     const ids = ["a", "b", "c"];
-    await expectIndexServed((d1) => db.knownVideoIds(d1, ids), ["sqlite_autoindex_videos_1"]);
-    await expectIndexServed((d1) => db.overridesFor(d1, ids), ["sqlite_autoindex_overrides_1"]);
-    await expectIndexServed((d1) => db.channelPolicies(d1, ["UCa"]), ["sqlite_autoindex_channels_1"]);
+    await expectIndexServed((d1) => db.scoringContext(d1, ids, ["UCa"]), [
+      "sqlite_autoindex_videos_1",
+      "sqlite_autoindex_overrides_1",
+      "sqlite_autoindex_channels_1",
+    ]);
   });
 
   // The guard itself must catch what it claims to.

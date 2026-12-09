@@ -7,6 +7,7 @@ import { pacificOffsetHours, quotaDayStart } from "./time";
 import type {
   CatalogVideo,
   ChannelPolicy,
+  CrawlLogRow,
   CrawlKind,
   OverrideAction,
   SourceKind,
@@ -33,6 +34,7 @@ export const MAX_SOURCE_FAILURES = 10;
 const MAX_BATCH = 1000;
 
 async function batched(db: D1Database, statements: D1PreparedStatement[]): Promise<void> {
+  if (statements.length === 0) return;
   for (let i = 0; i < statements.length; i += MAX_BATCH) {
     await db.batch(statements.slice(i, i + MAX_BATCH));
   }
@@ -192,32 +194,61 @@ export async function recordSourceFailure(
 
 /* ------------------------- channels & overrides -------------------------- */
 
-export async function channelPolicies(db: D1Database, channelIds: string[]): Promise<Map<string, ChannelPolicy>> {
-  const out = new Map<string, ChannelPolicy>();
-  if (channelIds.length === 0) return out;
-
-  const placeholders = channelIds.map(() => "?").join(",");
-  const { results } = await db
-    .prepare(`SELECT channel_id, policy FROM channels WHERE channel_id IN (${placeholders})`)
-    .bind(...channelIds)
-    .all<{ channel_id: string; policy: ChannelPolicy }>();
-
-  for (const row of results) out.set(row.channel_id, row.policy);
-  return out;
+/** What scoring a batch needs from D1, read in one round trip by scoringContext. */
+export interface ScoringContext {
+  /** Video ids already stored, so the crawler can count genuinely new discoveries. */
+  known: Set<string>;
+  /** Stored policy per channel; a channel missing from the map is neutral. */
+  policies: Map<string, ChannelPolicy>;
+  overrides: Map<string, OverrideAction>;
 }
 
-export async function overridesFor(db: D1Database, videoIds: string[]): Promise<Map<string, OverrideAction>> {
-  const out = new Map<string, OverrideAction>();
-  if (videoIds.length === 0) return out;
+const placeholders = (n: number) => Array.from({ length: n }, () => "?").join(",");
 
-  const placeholders = videoIds.map(() => "?").join(",");
-  const { results } = await db
-    .prepare(`SELECT video_id, action FROM overrides WHERE video_id IN (${placeholders})`)
-    .bind(...videoIds)
-    .all<{ video_id: string; action: OverrideAction }>();
+/**
+ * Everything scoring a batch needs from D1 (known ids, channel policies,
+ * overrides), as one db.batch: one subrequest instead of three, against the
+ * free plan's 50 per invocation. Each lookup is a primary-key probe per id.
+ * Pass `known: false` when every id is known to exist already (refresh only
+ * re-checks stored videos), and that lookup is skipped. At most 50 ids each,
+ * inside D1's 100 bound parameters per query.
+ */
+export async function scoringContext(
+  db: D1Database,
+  videoIds: string[],
+  channelIds: string[],
+  { known: lookUpKnown = true }: { known?: boolean } = {}
+): Promise<ScoringContext> {
+  const context: ScoringContext = { known: new Set(), policies: new Map(), overrides: new Map() };
+  const queries: Array<{ statement: D1PreparedStatement; collect: (rows: unknown[]) => void }> = [];
 
-  for (const row of results) out.set(row.video_id, row.action);
-  return out;
+  if (lookUpKnown && videoIds.length > 0) {
+    queries.push({
+      statement: db.prepare(`SELECT video_id FROM videos WHERE video_id IN (${placeholders(videoIds.length)})`).bind(...videoIds),
+      collect: (rows) => (rows as Array<{ video_id: string }>).forEach((r) => context.known.add(r.video_id)),
+    });
+  }
+  if (channelIds.length > 0) {
+    queries.push({
+      statement: db
+        .prepare(`SELECT channel_id, policy FROM channels WHERE channel_id IN (${placeholders(channelIds.length)})`)
+        .bind(...channelIds),
+      collect: (rows) =>
+        (rows as Array<{ channel_id: string; policy: ChannelPolicy }>).forEach((r) => context.policies.set(r.channel_id, r.policy)),
+    });
+  }
+  if (videoIds.length > 0) {
+    queries.push({
+      statement: db.prepare(`SELECT video_id, action FROM overrides WHERE video_id IN (${placeholders(videoIds.length)})`).bind(...videoIds),
+      collect: (rows) =>
+        (rows as Array<{ video_id: string; action: OverrideAction }>).forEach((r) => context.overrides.set(r.video_id, r.action)),
+    });
+  }
+  if (queries.length === 0) return context;
+
+  const results = await db.batch(queries.map((q) => q.statement));
+  queries.forEach((q, i) => q.collect(results[i]!.results));
+  return context;
 }
 
 /**
@@ -229,13 +260,17 @@ export async function recordChannels(
   channels: Array<{ channelId: string; title: string }>,
   at: string
 ): Promise<void> {
+  await batched(db, recordChannelStatements(db, channels, at));
+}
+
+function recordChannelStatements(
+  db: D1Database,
+  channels: Array<{ channelId: string; title: string }>,
+  at: string
+): D1PreparedStatement[] {
   const unique = new Map(channels.map((c) => [c.channelId, c.title]));
-  const statements = [...unique].map(([channelId, title]) =>
-    db
-      .prepare(`INSERT OR IGNORE INTO channels (channel_id, title, policy, first_seen) VALUES (?, ?, 'neutral', ?)`)
-      .bind(channelId, title, at)
-  );
-  await batched(db, statements);
+  const insert = db.prepare(`INSERT OR IGNORE INTO channels (channel_id, title, policy, first_seen) VALUES (?, ?, 'neutral', ?)`);
+  return [...unique].map(([channelId, title]) => insert.bind(channelId, title, at));
 }
 
 /* -------------------------------- videos -------------------------------- */
@@ -291,7 +326,26 @@ export async function upsertVideos(
   at: string,
   { markChecked = false }: { markChecked?: boolean } = {}
 ): Promise<void> {
-  if (videos.length === 0) return;
+  await batched(db, upsertVideoStatements(db, videos, at, markChecked));
+}
+
+/**
+ * A crawled batch's writes in one db.batch (one subrequest, one
+ * transaction): first the channels it met, recorded as neutral for operator
+ * review, then the scored videos. See recordChannels and upsertVideos.
+ */
+export async function storeScored(
+  db: D1Database,
+  channels: Array<{ channelId: string; title: string }>,
+  videos: UpsertVideo[],
+  at: string,
+  { markChecked = false }: { markChecked?: boolean } = {}
+): Promise<void> {
+  await batched(db, [...recordChannelStatements(db, channels, at), ...upsertVideoStatements(db, videos, at, markChecked)]);
+}
+
+function upsertVideoStatements(db: D1Database, videos: UpsertVideo[], at: string, markChecked: boolean): D1PreparedStatement[] {
+  if (videos.length === 0) return [];
   // Prepared once and bound per row, rather than re-preparing this SQL for each video.
   const upsert = db.prepare(
         `INSERT INTO videos (
@@ -315,7 +369,7 @@ export async function upsertVideos(
          WHERE ? = 1 OR videos.score IS NOT excluded.score OR ${CONTENT_CHANGED}`
   );
   const touchAll = markChecked ? 1 : 0;
-  const statements = videos.map((v) =>
+  return videos.map((v) =>
     upsert.bind(
       v.videoId,
       v.title,
@@ -335,7 +389,6 @@ export async function upsertVideos(
       touchAll
     )
   );
-  await batched(db, statements);
 }
 
 /**
@@ -611,23 +664,14 @@ export async function finishCrawl(db: D1Database, id: number, result: CrawlResul
     .run();
 }
 
-export async function recentCrawls(db: D1Database, limit = 20): Promise<unknown[]> {
-  const { results } = await db
-    .prepare(`SELECT * FROM crawl_log ORDER BY started_at DESC LIMIT ?`)
-    .bind(limit)
-    .all();
-  return results;
-}
+const CRAWL_LOG_COLUMNS = `id, kind, source_id, started_at, finished_at, api_units, fetched, kept, rejected, added, removed, error`;
 
-/** Video ids already known, so the crawler can count genuinely new discoveries. */
-export async function knownVideoIds(db: D1Database, videoIds: string[]): Promise<Set<string>> {
-  if (videoIds.length === 0) return new Set();
-  const placeholders = videoIds.map(() => "?").join(",");
+export async function recentCrawls(db: D1Database, limit = 20): Promise<CrawlLogRow[]> {
   const { results } = await db
-    .prepare(`SELECT video_id FROM videos WHERE video_id IN (${placeholders})`)
-    .bind(...videoIds)
-    .all<{ video_id: string }>();
-  return new Set(results.map((r) => r.video_id));
+    .prepare(`SELECT ${CRAWL_LOG_COLUMNS} FROM crawl_log ORDER BY started_at DESC LIMIT ?`)
+    .bind(limit)
+    .all<CrawlLogRow>();
+  return results;
 }
 
 /* ---------------------------- status page -------------------------------- */
@@ -731,11 +775,11 @@ export async function pruneHistory(db: D1Database, keepDays: number): Promise<vo
 }
 
 /** Most recent crawl runs that failed, for the status page's error list. */
-export async function recentCrawlErrors(db: D1Database, limit = 20): Promise<unknown[]> {
+export async function recentCrawlErrors(db: D1Database, limit = 20): Promise<CrawlLogRow[]> {
   const { results } = await db
-    .prepare(`SELECT * FROM crawl_log WHERE error IS NOT NULL ORDER BY started_at DESC LIMIT ?`)
+    .prepare(`SELECT ${CRAWL_LOG_COLUMNS} FROM crawl_log WHERE error IS NOT NULL ORDER BY started_at DESC LIMIT ?`)
     .bind(limit)
-    .all();
+    .all<CrawlLogRow>();
   return results;
 }
 

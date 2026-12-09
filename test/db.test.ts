@@ -342,12 +342,12 @@ describe("channels and overrides", () => {
     // A later crawl sees the same channel again.
     await db.recordChannels(env.DB, [{ channelId: "UCa", title: "A renamed" }], "2026-07-09T00:00:00Z");
 
-    const policies = await db.channelPolicies(env.DB, ["UCa"]);
+    const { policies } = await db.scoringContext(env.DB, [], ["UCa"]);
     expect(policies.get("UCa")).toBe("allow");
   });
 
   it("reports neutral for channels it has never seen", async () => {
-    const policies = await db.channelPolicies(env.DB, ["UCunknown"]);
+    const { policies } = await db.scoringContext(env.DB, [], ["UCunknown"]);
     expect(policies.get("UCunknown")).toBeUndefined();
   });
 
@@ -355,24 +355,59 @@ describe("channels and overrides", () => {
     await env.DB.prepare(
       "INSERT INTO overrides (video_id, action, created_at) VALUES ('x', 'exclude', '2026-07-01T00:00:00Z')"
     ).run();
-    const overrides = await db.overridesFor(env.DB, ["x", "y"]);
+    const { overrides } = await db.scoringContext(env.DB, ["x", "y"], []);
     expect(overrides.get("x")).toBe("exclude");
     expect(overrides.get("y")).toBeUndefined();
   });
 });
 
-describe("knownVideoIds", () => {
+describe("scoringContext", () => {
   beforeEach(reset);
 
   it("distinguishes new discoveries from re-crawls", async () => {
     await db.upsertVideos(env.DB, [video("existing")], "2026-07-01T00:00:00Z");
-    const known = await db.knownVideoIds(env.DB, ["existing", "brand-new"]);
+    const { known } = await db.scoringContext(env.DB, ["existing", "brand-new"], []);
     expect(known.has("existing")).toBe(true);
     expect(known.has("brand-new")).toBe(false);
   });
 
-  it("handles an empty input without querying", async () => {
-    expect(await db.knownVideoIds(env.DB, [])).toEqual(new Set());
+  it("skips the known-ids lookup when asked", async () => {
+    await db.upsertVideos(env.DB, [video("existing")], "2026-07-01T00:00:00Z");
+    const { known } = await db.scoringContext(env.DB, ["existing"], [], { known: false });
+    expect(known.size).toBe(0);
+  });
+
+  it("reads all three lookups in one round trip", async () => {
+    let batches = 0;
+    const counting = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch") batches++;
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await db.scoringContext(counting, ["a", "b"], ["UCa"]);
+    expect(batches).toBe(1);
+  });
+
+  it("handles empty input without querying", async () => {
+    const context = await db.scoringContext(env.DB, [], []);
+    expect(context.known).toEqual(new Set());
+    expect(context.policies).toEqual(new Map());
+    expect(context.overrides).toEqual(new Map());
+  });
+});
+
+describe("storeScored", () => {
+  beforeEach(reset);
+
+  it("records the channels and the videos together", async () => {
+    await db.storeScored(env.DB, [{ channelId: "UCnew", title: "New" }], [video("v", { channelId: "UCnew" })], "2026-07-01T00:00:00.000Z");
+
+    const channel = await env.DB.prepare("SELECT policy FROM channels WHERE channel_id = 'UCnew'").first<any>();
+    const row = await env.DB.prepare("SELECT status FROM videos WHERE video_id = 'v'").first<any>();
+    expect(channel.policy).toBe("neutral");
+    expect(row.status).toBe("active");
   });
 });
 
@@ -426,7 +461,7 @@ describe("status page queries", () => {
     const bad = await db.startCrawl(env.DB, "discovery", null, at);
     await db.finishCrawl(env.DB, bad, { apiUnits: 1, fetched: 0, kept: 0, rejected: 0, added: 0, error: "boom" }, at);
 
-    const errors = (await db.recentCrawlErrors(env.DB, 20)) as { id: number; error: string }[];
+    const errors = await db.recentCrawlErrors(env.DB, 20);
     expect(errors).toHaveLength(1);
     expect(errors[0]!.error).toBe("boom");
   });

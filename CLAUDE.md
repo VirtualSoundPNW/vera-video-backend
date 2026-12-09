@@ -157,7 +157,9 @@ curl "http://localhost:8787/stats?key=$STATUS_PAGE_KEY"                   # insp
   itself expired, so the source restarts from page 1 rather than retrying a
   dead token forever. And `sources.consecutive_failures` counts client errors
   (4xx other than quota, or a non-UC channel id): at `MAX_SOURCE_FAILURES`
-  (10) in `db.ts` the source is disabled. Quota exhaustion, 5xx and timeouts
+  (10) in `db.ts` the source is disabled. Re-enabling it (in a migration)
+  is just `UPDATE sources SET enabled = 1 …`: a trigger (0013) resets the
+  streak on any disabled-to-enabled change. Quota exhaustion, 5xx and timeouts
   don't count. A `quotaExceeded` response also ends the discovery run early.
 - **The delta cursor is a plain `updated_at` string, used verbatim.** Many rows
   share one timestamp (a crawl writes its batch with one `at`; data

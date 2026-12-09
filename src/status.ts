@@ -2,6 +2,7 @@
 
 import { barChart, pieChart, sparkline, type Point } from "./charts";
 import * as db from "./db";
+import type { CrawlLogRow } from "./types";
 import { pacificDate } from "./time";
 
 /** YouTube's default per-project cap; not something this app configures. */
@@ -30,7 +31,7 @@ export interface StatusData {
   refreshActivityByDay: db.RefreshDayCounts[];
   quotaUsedToday: number;
   quotaUsedByDay: db.DayCount[];
-  recentCrawlErrors: unknown[];
+  recentCrawlErrors: CrawlLogRow[];
   endpointUsage: db.EndpointUsage[];
   endpointHitsByDay: db.DayCount[];
 }
@@ -114,9 +115,8 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
-function errorRow(row: unknown): string {
-  const r = row as { started_at: string; kind: string; error: string };
-  return `<tr><td>${escapeHtml(r.started_at)}</td><td>${escapeHtml(r.kind)}</td><td>${escapeHtml(r.error)}</td></tr>`;
+function errorRow(row: CrawlLogRow): string {
+  return `<tr><td>${escapeHtml(row.started_at)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.error ?? "")}</td></tr>`;
 }
 
 /** Range-picker links that preserve the secret key and just swap `days`. */
