@@ -189,7 +189,7 @@ describe("autoPromoteChannels", () => {
     await seedChannel("UCgood", "neutral", "Good Channel");
     await seedActiveVideos("UCgood", 2);
 
-    expect(await db.autoPromoteChannels(env.DB, 2)).toBe(1);
+    expect(await db.autoPromoteChannels(env.DB, 2, ["UCgood"])).toBe(1);
 
     const row = await env.DB.prepare("SELECT kind, label FROM sources WHERE value = 'UCgood'").first<any>();
     expect(row).toMatchObject({ kind: "channel_uploads", label: "Good Channel uploads (auto)" });
@@ -207,22 +207,22 @@ describe("autoPromoteChannels", () => {
       "2026-07-01T00:00:00Z"
     );
 
-    expect(await db.autoPromoteChannels(env.DB, 2)).toBe(0);
+    expect(await db.autoPromoteChannels(env.DB, 2, ["UCnoisy"])).toBe(0);
   });
 
   it("never promotes a blocked channel", async () => {
     await seedChannel("UCblocked", "block");
     await seedActiveVideos("UCblocked", 5);
 
-    expect(await db.autoPromoteChannels(env.DB, 2)).toBe(0);
+    expect(await db.autoPromoteChannels(env.DB, 2, ["UCblocked"])).toBe(0);
   });
 
   it("skips channels that are already sources, and is safe to re-run", async () => {
     await seedChannel("UCgood");
     await seedActiveVideos("UCgood", 3);
 
-    expect(await db.autoPromoteChannels(env.DB, 2)).toBe(1);
-    expect(await db.autoPromoteChannels(env.DB, 2)).toBe(0);
+    expect(await db.autoPromoteChannels(env.DB, 2, ["UCgood"])).toBe(1);
+    expect(await db.autoPromoteChannels(env.DB, 2, ["UCgood"])).toBe(0);
 
     const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM sources WHERE value = 'UCgood'").first<{ n: number }>();
     expect(row!.n).toBe(1);
@@ -232,7 +232,26 @@ describe("autoPromoteChannels", () => {
     await seedChannel("HCweirdid");
     await seedActiveVideos("HCweirdid", 3);
 
-    expect(await db.autoPromoteChannels(env.DB, 2)).toBe(0);
+    expect(await db.autoPromoteChannels(env.DB, 2, ["HCweirdid"])).toBe(0);
+  });
+
+  it("only considers the channels it is given", async () => {
+    await seedChannel("UCcrawled");
+    await seedChannel("UCelsewhere");
+    await seedActiveVideos("UCcrawled", 2);
+    await seedActiveVideos("UCelsewhere", 2);
+
+    expect(await db.autoPromoteChannels(env.DB, 2, ["UCcrawled", "UCcrawled"])).toBe(1);
+
+    const { results } = await env.DB.prepare("SELECT value FROM sources WHERE kind = 'channel_uploads'").all<{ value: string }>();
+    expect(results.map((r) => r.value)).toEqual(["UCcrawled"]);
+  });
+
+  it("does nothing without channel ids", async () => {
+    await seedChannel("UCgood");
+    await seedActiveVideos("UCgood", 3);
+
+    expect(await db.autoPromoteChannels(env.DB, 2, [])).toBe(0);
   });
 });
 

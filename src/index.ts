@@ -125,12 +125,6 @@ app.get("/catalog", async (c) => {
   return c.json(body, 200, { ETag: etag, "Cache-Control": CATALOG_CACHE_CONTROL });
 });
 
-/** Crawl history — the tuning surface for the relevance filter and quota use. */
-app.get("/stats", async (c) => {
-  const [meta, crawls] = await Promise.all([db.catalogMeta(c.env.DB), db.recentCrawls(c.env.DB)]);
-  return c.json({ activeVideos: meta.count, lastUpdated: meta.maxUpdated, recentCrawls: crawls });
-});
-
 /**
  * Constant-time key check. Both sides are hashed first so the comparison
  * doesn't leak the expected key's length either. A missing or empty
@@ -147,21 +141,39 @@ async function statusKeyMatches(given: string | undefined, expected: string | un
   return crypto.subtle.timingSafeEqual(a, b);
 }
 
+/**
+ * Operator-only routes: `?key=` must match STATUS_PAGE_KEY. A wrong or
+ * missing key gets the same 404 as an unknown path, so a scanner can't tell
+ * the route exists. These routes read thousands of D1 rows per request
+ * (/stats counts the active catalog; /status also groups the whole videos
+ * table), and the free plan's daily read allowance is shared with the
+ * crawler and the app: left public, a few hundred requests a day would use
+ * it up and fail every query until the reset. The key rides in the URL, so
+ * the response must never be cached anywhere it could leak from.
+ */
+const OPERATOR_PATHS = ["/stats", "/status"] as const;
+for (const path of OPERATOR_PATHS) {
+  app.use(path, async (c, next) => {
+    if (!(await statusKeyMatches(c.req.query("key"), c.env.STATUS_PAGE_KEY))) {
+      return c.json({ error: "not found" }, 404);
+    }
+    await next();
+    c.header("Cache-Control", "private, no-store");
+  });
+}
+
+/** Crawl history — the tuning surface for the relevance filter and quota use. */
+app.get("/stats", async (c) => {
+  const [meta, crawls] = await Promise.all([db.catalogMeta(c.env.DB), db.recentCrawls(c.env.DB)]);
+  return c.json({ activeVideos: meta.count, lastUpdated: meta.maxUpdated, recentCrawls: crawls });
+});
+
 /** Operator dashboard: videos over time, quota burn, errors, endpoint usage. */
 app.get("/status", async (c) => {
-  const key = c.req.query("key");
-  if (!(await statusKeyMatches(key, c.env.STATUS_PAGE_KEY))) {
-    // 404, not 401/403 — don't confirm to a scanner that this route exists.
-    return c.text("not found", 404);
-  }
-
   const windowDays = parseWindowDays(c.req.query("days"));
   const data = await gatherStatusData(c.env.DB, windowDays);
-  return c.html(renderStatusPage(data, key!), 200, {
-    // The URL carries a secret in its query string — must never be cached
-    // anywhere the key could leak from (browser or shared/edge cache).
-    "Cache-Control": "private, no-store",
-  });
+  // The key gate above has already checked it is present and correct.
+  return c.html(renderStatusPage(data, c.req.query("key")!));
 });
 
 app.notFound((c) => c.json({ error: "not found" }, 404));

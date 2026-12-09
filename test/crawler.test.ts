@@ -412,6 +412,25 @@ describe("runDiscovery — auto-promotion", () => {
     const row = await env.DB.prepare("SELECT id FROM sources WHERE value = 'UConehit'").first();
     expect(row).toBeNull();
   });
+
+  it("promotes a channel whose earlier accepted video and this search's video together reach the threshold", async () => {
+    await seedSearchSource();
+    stubYouTube({
+      searchIds: ["v1"],
+      videos: [{ id: "v1", title: "Band live at The Vera Project", channelId: "UCreturning", channelTitle: "Returning" }],
+    });
+    // One accepted video from an earlier crawl.
+    await env.DB.prepare(
+      `INSERT INTO videos (video_id, title, channel_id, published_at, status, first_seen, last_seen, updated_at)
+       VALUES ('earlier', 'Earlier', 'UCreturning', '2026-01-01T00:00:00Z', 'active',
+               '2026-07-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z')`
+    ).run();
+
+    await runDiscovery({ ...env, DISCOVERY_QUOTA_TARGET: "101" } as unknown as Env);
+
+    const row = await env.DB.prepare("SELECT kind FROM sources WHERE value = 'UCreturning'").first();
+    expect(row).toMatchObject({ kind: "channel_uploads" });
+  });
 });
 
 describe("runDiscovery — failure handling", () => {

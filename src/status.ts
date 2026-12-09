@@ -36,8 +36,10 @@ export interface StatusData {
 }
 
 export async function gatherStatusData(d1: D1Database, windowDays: number): Promise<StatusData> {
-  const [meta, statusCounts, videosByDay, refreshByDay, quotaToday, quotaByDay, errors, usage, hitsByDay] = await Promise.all([
-    db.catalogMeta(d1),
+  // The active count comes from videosByStatus, which already reads every row
+  // once; catalogMeta would read the active ones a second time.
+  const [version, statusCounts, videosByDay, refreshByDay, quotaToday, quotaByDay, errors, usage, hitsByDay] = await Promise.all([
+    db.catalogVersion(d1),
     db.videosByStatus(d1),
     db.videosAddedByDay(d1, windowDays),
     db.refreshActivityByDay(d1, windowDays),
@@ -50,8 +52,8 @@ export async function gatherStatusData(d1: D1Database, windowDays: number): Prom
 
   return {
     windowDays,
-    activeVideos: meta.count,
-    lastUpdated: meta.maxUpdated,
+    activeVideos: statusCounts.active,
+    lastUpdated: version,
     videosByStatus: statusCounts,
     videosAddedByDay: videosByDay,
     refreshActivityByDay: refreshByDay,

@@ -33,7 +33,7 @@ Cloudflare skill still show; it falls through to the Hono router and 404s):
 ```bash
 curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"     # discovery
 curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=45+*+*+*+*"    # refresh
-curl "http://localhost:8787/stats"                                        # inspect result
+curl "http://localhost:8787/stats?key=$STATUS_PAGE_KEY"                   # inspect result (key from .dev.vars)
 ```
 
 ## Layout
@@ -69,7 +69,9 @@ curl "http://localhost:8787/stats"                                        # insp
   cheap channel sources would starve the searches — the only mechanism that
   discovers *new* channels — down to ~1 crawl/day.
 - **Channels are auto-promoted to sources, not to trust.** After each search
-  crawl, `autoPromoteChannels` adds any channel with
+  crawl, `autoPromoteChannels` looks at the channels that search returned
+  (only those can newly cross the threshold; scanning every channel read
+  ~12K rows per run) and adds any with
   `AUTO_PROMOTE_MIN_ACTIVE` filter-accepted videos as a `channel_uploads`
   source (label suffixed `(auto)`), leaving `channels.policy` at `neutral` so
   its uploads are still scored. Setting `policy='allow'` (skip scoring) stays
@@ -145,8 +147,16 @@ curl "http://localhost:8787/stats"                                        # insp
   inside such a group, and it reports `hasMore`. The full catalog is
   deliberately uncapped: the app treats a full response as the complete
   catalog and marks anything missing from it as removed. The ETag comes from
-  `catalogVersion` (MAX `updated_at` over *all* rows, one index seek), not a
-  count. Every client-visible change bumps some row's `updated_at`.
+  `catalogVersion` (MAX `updated_at` over delta-visible rows, one index
+  seek), not a count. Every client-visible change bumps some row's
+  `updated_at`; first-sight rejects don't, so they leave the ETag alone.
+- **Deltas read through the partial index `idx_videos_delta`** (migration
+  0011), whose WHERE clause is `DELTA_ROWS` in `db.ts`, verbatim. SQLite
+  only uses a partial index when the query repeats its condition, so change
+  both together (a new migration recreating the index). The queries name it
+  with `INDEXED BY`, so drift fails loudly in tests instead of silently going
+  back to reading all ~70K rows per delta, which is what the OR across
+  statuses did without it.
 - **The Vera Project's channel ID is deliberately not hardcoded.** Inventing a
   plausible `UC...` would silently crawl the wrong channel. The crawler records
   every channel it meets as `neutral` for an operator to promote (see README).
@@ -158,9 +168,12 @@ curl "http://localhost:8787/stats"                                        # insp
   `UPDATE`. On a fresh database the channel row doesn't exist yet, so an
   `UPDATE` (as in 0003/0005) silently does nothing. Target sources by
   `(kind, value)`, never by autoincrement `id`.
-- **`GET /status` is gated by `?key=` against `STATUS_PAGE_KEY`, not public.**
-  A wrong/missing key 404s rather than 401/403, so a scanner can't tell the
-  route exists. An unset or empty `STATUS_PAGE_KEY` locks the page rather than
+- **`GET /status` and `GET /stats` are gated by `?key=` against
+  `STATUS_PAGE_KEY`, not public.** Both read thousands of D1 rows per request
+  and share the free plan's daily read allowance with the crawler and the
+  app, so a public one is a cheap way to take the service down for a day.
+  A wrong/missing key gets the same JSON 404 as an unknown path, so a scanner
+  can't tell the routes exist. An unset or empty `STATUS_PAGE_KEY` locks the page rather than
   opening it; tests pin the key in `vitest.config.ts`, because CI's
   `.dev.vars` is the empty example. The comparison is constant-time. Because
   the secret rides in the URL, the response always sets
@@ -185,7 +198,7 @@ but bare titles, channel blocks (`migrations/0009`). Watch for this with
 promoted to a source and its whole upload history gets mined, so one filter
 gap turns into hundreds of rows. `src/filter.ts` scores candidates;
 precedence is **override → channel policy → keyword score**. The weights are
-a starting point, not truth — `crawl_log` and `GET /stats` exist to tune them
+a starting point, not truth — `crawl_log` and `GET /stats?key=` exist to tune them
 against real results. `test/filter.test.ts` pins the specific disambiguations
 for both venues; keep adding cases there rather than tweaking weights blind.
 Before changing a rule, run the active catalog through the old and new

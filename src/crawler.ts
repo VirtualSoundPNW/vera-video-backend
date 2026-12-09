@@ -50,16 +50,14 @@ async function scoreAndStore(
   videos: VideoDetails[],
   at: string,
   { markChecked }: { markChecked: boolean }
-): Promise<{ kept: number; rejected: number; added: number; removed: number }> {
+): Promise<{ kept: number; rejected: number; added: number; removed: number; channelIds: string[] }> {
   const { relevanceThreshold } = config(env);
   const videoIds = videos.map((v) => v.videoId);
+  const channelIds = [...new Set(videos.map((v) => v.channelId))].filter(Boolean);
 
   const [known, policies, overrides] = await Promise.all([
     db.knownVideoIds(env.DB, videoIds),
-    db.channelPolicies(
-      env.DB,
-      [...new Set(videos.map((v) => v.channelId))].filter(Boolean)
-    ),
+    db.channelPolicies(env.DB, channelIds),
     db.overridesFor(env.DB, videoIds),
   ]);
 
@@ -103,7 +101,7 @@ async function scoreAndStore(
   await db.upsertVideos(env.DB, rows, at, { markChecked });
 
   const added = videoIds.filter((id) => !known.has(id)).length;
-  return { kept, rejected, added, removed };
+  return { kept, rejected, added, removed, channelIds };
 }
 
 function errorMessage(error: unknown): string {
@@ -121,11 +119,12 @@ async function crawlOneSource(
   env: Env,
   source: SourceRow,
   discoveryPageSize: number
-): Promise<{ result: db.CrawlResult; quotaExceeded: boolean }> {
+): Promise<{ result: db.CrawlResult; quotaExceeded: boolean; channelIds: string[] }> {
   const at = new Date().toISOString();
   const crawlId = await db.startCrawl(env.DB, "discovery", source.id, at);
   const result: db.CrawlResult = { apiUnits: 0, fetched: 0, kept: 0, rejected: 0, added: 0 };
   let quotaExceeded = false;
+  let channelIds: string[] = [];
 
   try {
     // Quota is billed per request, so charge before awaiting: a call that
@@ -150,7 +149,12 @@ async function crawlOneSource(
       const videos = await fetchVideoDetails(page.videoIds, env.YOUTUBE_API_KEY);
       // Most of what discovery fetches is already stored unchanged; those
       // rows are skipped rather than rewritten (see upsertVideos).
-      Object.assign(result, await scoreAndStore(env, videos, at, { markChecked: false }));
+      const stored = await scoreAndStore(env, videos, at, { markChecked: false });
+      result.kept = stored.kept;
+      result.rejected = stored.rejected;
+      result.added = stored.added;
+      result.removed = stored.removed;
+      channelIds = stored.channelIds;
     }
 
     // A null nextPageToken means we reached the end; storing null restarts this
@@ -190,7 +194,7 @@ async function crawlOneSource(
   }
 
   await db.finishCrawl(env.DB, crawlId, result, new Date().toISOString());
-  return { result, quotaExceeded };
+  return { result, quotaExceeded, channelIds };
 }
 
 /**
@@ -239,7 +243,7 @@ export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
       break;
     }
 
-    const { result, quotaExceeded } = await crawlOneSource(env, source, discoveryPageSize);
+    const { result, quotaExceeded, channelIds } = await crawlOneSource(env, source, discoveryPageSize);
     total.apiUnits += result.apiUnits;
     total.fetched += result.fetched;
     total.kept += result.kept;
@@ -257,10 +261,11 @@ export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
     }
 
     // Only search results can surface a channel we aren't already mining, so
-    // this only needs to run after search crawls. Newly added sources have a
-    // NULL last_crawled_at and jump to the head of the channel rotation.
-    if (source.kind === "search") {
-      const promoted = await db.autoPromoteChannels(env.DB, autoPromoteMinActive);
+    // this only needs to run after search crawls, and only over the channels
+    // that search just returned. Newly added sources have a NULL
+    // last_crawled_at and jump to the head of the channel rotation.
+    if (source.kind === "search" && channelIds.length > 0) {
+      const promoted = await db.autoPromoteChannels(env.DB, autoPromoteMinActive, channelIds);
       if (promoted > 0) console.log(`discovery: auto-promoted ${promoted} channel(s) to channel_uploads sources`);
     }
   }

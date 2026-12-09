@@ -115,6 +115,28 @@ describe("GET /catalog", () => {
     expect(body.hasMore).toBe(false);
   });
 
+  // Most of each crawl's writes are candidates rejected on first sight. They
+  // never reach clients, so they must not invalidate every client's ETag.
+  it("keeps the ETag when only first-sight rejects are added", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
+    const before = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
+
+    await db.upsertVideos(env.DB, [video("junk", { status: "rejected" })], "2026-07-02T00:00:00Z");
+    const after = await SELF.fetch("https://backend.test/catalog", { headers: { "If-None-Match": before! } });
+
+    expect(after.status).toBe(304);
+  });
+
+  it("changes the ETag when an active video is rejected", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
+    const before = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
+
+    await db.upsertVideos(env.DB, [video("a", { status: "rejected" })], "2026-07-02T00:00:00Z");
+    const after = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
+
+    expect(after).not.toBe(before);
+  });
+
   it("changes the ETag when a video is removed", async () => {
     await db.upsertVideos(env.DB, [video("a"), video("b")], "2026-07-01T00:00:00Z");
     const before = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
@@ -228,10 +250,22 @@ describe("GET /stats", () => {
       "2026-07-01T00:00:05Z"
     );
 
-    const body = (await SELF.fetch("https://backend.test/stats").then((r) => r.json())) as any;
+    const res = await SELF.fetch(`https://backend.test/stats?key=${env.STATUS_PAGE_KEY}`);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    const body = (await res.json()) as any;
     expect(body.activeVideos).toBe(1);
     expect(body.recentCrawls).toHaveLength(1);
     expect(body.recentCrawls[0]).toMatchObject({ api_units: 101, kept: 4, rejected: 46 });
+    expect(body.lastUpdated).toBe("2026-07-01T00:00:00Z");
+  });
+
+  // It reads thousands of rows per request, so it must not be open to anyone.
+  it("404s like an unknown route without the key", async () => {
+    for (const url of ["https://backend.test/stats", "https://backend.test/stats?key=wrong"]) {
+      const res = await SELF.fetch(url);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: "not found" });
+    }
   });
 });
 

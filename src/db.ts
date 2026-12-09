@@ -103,21 +103,36 @@ export async function pickDueSearchSource(db: D1Database, cutoff: string): Promi
  * through the filter. This promotes the *crawl*, not the *trust*; 'allow' is
  * still an operator decision (see migrations/0003_promote_high_yield_channels).
  * Returns how many sources were added.
+ *
+ * Only `channelIds` are considered: the channels in the search page just
+ * crawled. A channel's active count only rises when discovery stores one of
+ * its videos, and a channel that isn't a source yet is only reached through a
+ * search, so those are the only candidates that can have crossed the
+ * threshold. Considering every channel read all ~5.6K active videos plus
+ * their rows, ~12K rows per search run and the largest daily read in
+ * `wrangler d1 insights`. Restricted, it reads only these channels' videos
+ * through idx_videos_channel. (A channel lifted over the threshold some other
+ * way, e.g. an override migration, is picked up the next time a search
+ * returns one of its videos.) At most 50 ids, inside D1's 100 bound
+ * parameters per query.
  */
-export async function autoPromoteChannels(db: D1Database, minActive: number): Promise<number> {
+export async function autoPromoteChannels(db: D1Database, minActive: number, channelIds: string[]): Promise<number> {
+  const ids = [...new Set(channelIds)];
+  if (ids.length === 0) return 0;
   const result = await db
     .prepare(
       `INSERT OR IGNORE INTO sources (kind, value, label)
        SELECT 'channel_uploads', c.channel_id, c.title || ' uploads (auto)'
          FROM channels c
-         JOIN videos v ON v.channel_id = c.channel_id AND v.status = 'active'
-        WHERE c.policy != 'block'
+         JOIN videos v INDEXED BY idx_videos_channel ON v.channel_id = c.channel_id AND v.status = 'active'
+        WHERE c.channel_id IN (${ids.map(() => "?").join(",")})
+          AND c.policy != 'block'
           AND c.channel_id LIKE 'UC%'
           AND c.channel_id NOT IN (SELECT value FROM sources WHERE kind = 'channel_uploads')
         GROUP BY c.channel_id, c.title
        HAVING COUNT(*) >= ?`
     )
-    .bind(minActive)
+    .bind(...ids, minActive)
     .run();
   return result.meta.changes ?? 0;
 }
@@ -396,21 +411,32 @@ const CATALOG_COLUMNS = `video_id, title, description, channel_id, channel_title
  * (`updated_at > first_seen`), which is how a video that was active and later
  * rejected looks (a filter change, a channel block); without them, clients
  * that already synced the video would keep showing it. Rejected at first
- * sight never changes after insert, so the ~60K filtered-out candidates never
+ * sight never changes after insert, so the ~63K filtered-out candidates never
  * reach clients. The app treats any status other than 'active' as hidden.
+ *
+ * This is also the WHERE clause of the partial index idx_videos_delta
+ * (migrations/0011). SQLite only uses a partial index when the query repeats
+ * its condition, so the two must stay identical. Every query below names the
+ * index with INDEXED BY: if they ever drift apart, the query fails loudly
+ * instead of silently reading the whole table again (it used to: ~70K rows
+ * per delta, through a MULTI-INDEX OR on status).
  */
 const DELTA_ROWS = `(status IN ('active', 'removed') OR (status = 'rejected' AND updated_at > first_seen))`;
+const DELTA_INDEX = `INDEXED BY idx_videos_delta`;
+
+const CATALOG_VERSION_SQL = `SELECT MAX(updated_at) AS version FROM videos ${DELTA_INDEX} WHERE ${DELTA_ROWS}`;
 
 /**
- * Catalog version: the newest updated_at across *every* row. One index seek
- * on idx_videos_updated_at, so it is cheap enough to run on every request
- * (including ones answered 304). Every client-visible change moves it,
- * removals and status flips included, because each of those bumps the row's
- * updated_at. Newly inserted rejected rows move it too, which only costs a
- * client an empty delta.
+ * Catalog version: the newest updated_at across the rows a client can ever
+ * receive (DELTA_ROWS). One seek on idx_videos_delta, so it is cheap enough
+ * to run on every request, including ones answered 304. Every client-visible
+ * change moves it, because each one bumps the updated_at of a delta-visible
+ * row: a new or changed active row, a removal, an active row turning
+ * rejected. A candidate rejected on first sight is invisible to clients and
+ * doesn't move it, so the hourly crawl's rejects no longer change the ETag.
  */
 export async function catalogVersion(db: D1Database): Promise<string | null> {
-  const row = await db.prepare(`SELECT MAX(updated_at) AS version FROM videos`).first<{ version: string | null }>();
+  const row = await db.prepare(CATALOG_VERSION_SQL).first<{ version: string | null }>();
   return row?.version ?? null;
 }
 
@@ -423,7 +449,7 @@ export async function catalogVersion(db: D1Database): Promise<string | null> {
  */
 export async function fullCatalog(db: D1Database): Promise<{ videos: CatalogVideo[]; version: string | null }> {
   const [versionResult, rowsResult] = await db.batch([
-    db.prepare(`SELECT MAX(updated_at) AS version FROM videos`),
+    db.prepare(CATALOG_VERSION_SQL),
     db.prepare(`SELECT ${CATALOG_COLUMNS} FROM videos WHERE status = 'active' ORDER BY published_at DESC`),
   ]);
   const version = (versionResult!.results[0] as { version: string | null } | undefined)?.version ?? null;
@@ -445,11 +471,14 @@ export interface DeltaPage {
  * its whole batch with one timestamp; data migrations stamp hundreds at
  * once), so a page that fills up is extended to the end of its last
  * timestamp's group. Cutting inside a group would skip the rest of it.
+ *
+ * All three queries walk idx_videos_delta (updated_at, video_id) in order, so
+ * a page reads only the rows it returns, plus one row to answer hasMore.
  */
 export async function catalogSince(db: D1Database, since: string, limit = MAX_PAGE): Promise<DeltaPage> {
   const { results: page } = await db
     .prepare(
-      `SELECT ${CATALOG_COLUMNS} FROM videos
+      `SELECT ${CATALOG_COLUMNS} FROM videos ${DELTA_INDEX}
         WHERE updated_at > ? AND ${DELTA_ROWS}
         ORDER BY updated_at ASC, video_id ASC
         LIMIT ?`
@@ -465,23 +494,33 @@ export async function catalogSince(db: D1Database, since: string, limit = MAX_PA
   const [tailResult, moreResult] = await db.batch([
     db
       .prepare(
-        `SELECT ${CATALOG_COLUMNS} FROM videos
+        `SELECT ${CATALOG_COLUMNS} FROM videos ${DELTA_INDEX}
           WHERE updated_at = ? AND video_id > ? AND ${DELTA_ROWS}
           ORDER BY video_id ASC`
       )
       .bind(last.updated_at, last.video_id),
-    db.prepare(`SELECT 1 AS more FROM videos WHERE updated_at > ? AND ${DELTA_ROWS} LIMIT 1`).bind(last.updated_at),
+    db
+      .prepare(`SELECT 1 AS more FROM videos ${DELTA_INDEX} WHERE updated_at > ? AND ${DELTA_ROWS} LIMIT 1`)
+      .bind(last.updated_at),
   ]);
   const rows = [...page, ...(tailResult!.results as CatalogRow[])];
   return { videos: rows.map(toCatalogVideo), cursor: last.updated_at, hasMore: moreResult!.results.length > 0 };
 }
 
-/** Active count and newest active change, for /stats and /status (not the ETag; see catalogVersion). */
+/**
+ * Active count and catalog version, for /stats. The count reads one
+ * idx_videos_status_published entry per active video (~5.6K rows), which is
+ * why /stats is key-gated. The version used to be MAX(updated_at) over active
+ * rows, which also fetched every one of those rows (~11K rows read in all).
+ */
 export async function catalogMeta(db: D1Database): Promise<{ count: number; maxUpdated: string | null }> {
-  const row = await db
-    .prepare(`SELECT COUNT(*) AS count, MAX(updated_at) AS max_updated FROM videos WHERE status = 'active'`)
-    .first<{ count: number; max_updated: string | null }>();
-  return { count: row?.count ?? 0, maxUpdated: row?.max_updated ?? null };
+  const [countResult, versionResult] = await db.batch([
+    db.prepare(`SELECT COUNT(*) AS count FROM videos WHERE status = 'active'`),
+    db.prepare(CATALOG_VERSION_SQL),
+  ]);
+  const count = (countResult!.results[0] as { count: number } | undefined)?.count ?? 0;
+  const version = (versionResult!.results[0] as { version: string | null } | undefined)?.version ?? null;
+  return { count, maxUpdated: version };
 }
 
 /* ------------------------------ crawl log ------------------------------- */
