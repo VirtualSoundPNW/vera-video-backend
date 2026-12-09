@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Checkout is the only thing that touches the GitHub token.
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest

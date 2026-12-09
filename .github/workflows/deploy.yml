@@ -9,6 +9,11 @@ concurrency:
   group: deploy-production   # never let two deploys race
   cancel-in-progress: false
 
+# Checkout is the only thing that touches the GitHub token; the deploy itself
+# authenticates with CLOUDFLARE_API_TOKEN.
+permissions:
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
