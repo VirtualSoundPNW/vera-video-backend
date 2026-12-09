@@ -684,13 +684,15 @@ export interface DayCount {
 /**
  * Videos added to the catalog per day, most recent `sinceDays` days, by first
  * discovery. Rows rejected by the filter are left out: they never reached
- * the catalog, and they outnumber real additions many times over.
+ * the catalog, and they outnumber real additions many times over. The
+ * partial index idx_videos_added (0014) holds exactly the non-rejected rows;
+ * its condition is repeated here verbatim, which SQLite needs to use it.
  */
 export async function videosAddedByDay(db: D1Database, sinceDays: number): Promise<DayCount[]> {
   const { results } = await db
     .prepare(
       `SELECT date(first_seen) AS day, COUNT(*) AS count
-         FROM videos
+         FROM videos INDEXED BY idx_videos_added
         WHERE first_seen >= date('now', ?) AND status != 'rejected'
         GROUP BY day
         ORDER BY day`
