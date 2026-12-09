@@ -120,6 +120,32 @@ describe("scoreCandidate — rejects the other Black Lodge", () => {
   });
 });
 
+describe("scoreCandidate — weights", () => {
+  // The STRONG_NEGATIVE promise: one hit sinks even the strongest positive,
+  // a name match plus capped context.
+  it("lets one disambiguation outweigh a name match with full context", () => {
+    const decision = evaluate(
+      // Name (5) + four context hits, capped (4) = 9; one Twin Peaks hit must still sink it.
+      candidate({ title: "Black Lodge all ages show, Seattle Center venue", description: "A Twin Peaks night" }),
+      neutral
+    );
+    expect(decision.keep).toBe(false);
+  });
+
+  it("counts powwow spellings as one disambiguation, not two", () => {
+    for (const spelling of ["powwow", "pow wow", "powwows", "pow-wow"]) {
+      const withIt = scoreCandidate(candidate({ title: `Black Lodge ${spelling}` })).score;
+      const without = scoreCandidate(candidate({ title: "Black Lodge" })).score;
+      expect(without - withIt, spelling).toBe(7);
+    }
+  });
+
+  // Seattle Center is where the venue is, so it is worth two context hits.
+  it("keeps a bare 'Vera' with Seattle Center", () => {
+    expect(evaluate(candidate({ title: "Knowmads play at the Vera", description: "Seattle Center" }), neutral).keep).toBe(true);
+  });
+});
+
 describe("scoreCandidate — rejects the other Veras", () => {
   const rejects: Array<[string, Partial<Candidate>]> = [
     ["Vera Rubin Observatory", { title: "Vera Rubin Observatory first light images" }],
