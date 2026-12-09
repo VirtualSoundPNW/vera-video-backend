@@ -40,7 +40,7 @@ async function batched(db: D1Database, statements: D1PreparedStatement[]): Promi
 
 /* ------------------------------- sources -------------------------------- */
 
-const SOURCE_COLUMNS = `id, kind, value, label, enabled, page_token, last_crawled_at`;
+const SOURCE_COLUMNS = `id, kind, value, label, enabled, page_token, last_crawled_at, backfilled_at`;
 
 /**
  * Least-recently-crawled enabled source; NULLs (never crawled) sort first,
@@ -137,7 +137,12 @@ export async function autoPromoteChannels(db: D1Database, minActive: number, cha
   return result.meta.changes ?? 0;
 }
 
-/** A successful crawl: store where to resume and clear the failure streak. */
+/**
+ * A successful crawl: store where to resume and clear the failure streak. A
+ * null `nextPageToken` means the crawl ended on the source's last page (or
+ * the source is head-only already), so the first one also stamps
+ * backfilled_at: the backlog is mined, and from now on only page 1 matters.
+ */
 export async function advanceSource(
   db: D1Database,
   sourceId: number,
@@ -145,8 +150,13 @@ export async function advanceSource(
   at: string
 ): Promise<void> {
   await db
-    .prepare(`UPDATE sources SET page_token = ?, last_crawled_at = ?, consecutive_failures = 0 WHERE id = ?`)
-    .bind(nextPageToken, at, sourceId)
+    .prepare(
+      `UPDATE sources
+          SET page_token = ?, last_crawled_at = ?, consecutive_failures = 0,
+              backfilled_at = COALESCE(backfilled_at, ?)
+        WHERE id = ?`
+    )
+    .bind(nextPageToken, at, nextPageToken === null ? at : null, sourceId)
     .run();
 }
 
@@ -349,6 +359,39 @@ export async function stalestVideoIds(db: D1Database, limit: number): Promise<st
     .bind(limit)
     .all<{ video_id: string }>();
   return results.map((r) => r.video_id);
+}
+
+/**
+ * Removed videos not checked recently, stalest first: refresh re-checks a few
+ * each run in case one became playable again (embedding re-enabled, made
+ * public again). Reads `limit` entries of the partial index
+ * idx_videos_removed_checked, which holds only removed rows.
+ */
+export async function stalestRemovedIds(db: D1Database, limit: number): Promise<string[]> {
+  if (limit <= 0) return [];
+  const { results } = await db
+    .prepare(
+      `SELECT video_id FROM videos INDEXED BY idx_videos_removed_checked
+        WHERE status = 'removed'
+        ORDER BY checked_at ASC
+        LIMIT ?`
+    )
+    .bind(limit)
+    .all<{ video_id: string }>();
+  return results.map((r) => r.video_id);
+}
+
+/**
+ * Removed videos re-checked and still unplayable: only checked_at moves, so
+ * they go to the back of the re-check queue. updated_at stays put, because
+ * nothing a client sees changed.
+ */
+export async function markRemovedChecked(db: D1Database, videoIds: string[], at: string): Promise<void> {
+  const update = db.prepare(`UPDATE videos SET checked_at = ? WHERE video_id = ? AND status = 'removed'`);
+  await batched(
+    db,
+    videoIds.map((id) => update.bind(at, id))
+  );
 }
 
 /** A video YouTube no longer returns is gone (deleted/private); tell clients. */

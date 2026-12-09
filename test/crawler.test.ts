@@ -60,6 +60,8 @@ function googleError(status: number, reason: string) {
 }
 
 const calls: string[] = [];
+/** Every stubbed request's full URL, for assertions on query parameters (page tokens, ids). */
+const requests: URL[] = [];
 
 function stubYouTube(opts: StubOptions) {
   vi.stubGlobal(
@@ -67,6 +69,7 @@ function stubYouTube(opts: StubOptions) {
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       calls.push(url.pathname);
+      requests.push(url);
       if (opts.fail && url.pathname.endsWith(`/${opts.fail.path}`)) {
         return googleError(opts.fail.status, opts.fail.reason);
       }
@@ -112,6 +115,7 @@ async function reset() {
     env.DB.prepare("DELETE FROM crawl_log"),
   ]);
   calls.length = 0;
+  requests.length = 0;
 }
 
 beforeEach(reset);
@@ -373,6 +377,48 @@ describe("runDiscovery — search cadence", () => {
 
     expect(calls.filter((c) => c.endsWith("/search")).length).toBe(1);
     expect(result.apiUnits).toBe(101);
+  });
+});
+
+describe("runDiscovery — head-only crawling after backfill", () => {
+  async function sourceRow(id: number) {
+    return env.DB.prepare("SELECT page_token, backfilled_at FROM sources WHERE id = ?").bind(id).first<any>();
+  }
+
+  it("keeps walking a source's backlog until the last page", async () => {
+    const source = await seedSearchSource();
+    await env.DB.prepare("UPDATE sources SET page_token = 'PAGE3' WHERE id = ?").bind(source!.id).run();
+    stubYouTube({ searchIds: ["v1"], nextPageToken: "PAGE4", videos: [{ id: "v1", title: "The Vera Project" }] });
+
+    await runDiscovery(env);
+
+    expect(requests[0]!.searchParams.get("pageToken")).toBe("PAGE3");
+    expect(await sourceRow(source!.id)).toEqual({ page_token: "PAGE4", backfilled_at: null });
+  });
+
+  it("marks a source backfilled when its walk reaches the last page", async () => {
+    const source = await seedSearchSource();
+    await env.DB.prepare("UPDATE sources SET page_token = 'PAGE9' WHERE id = ?").bind(source!.id).run();
+    stubYouTube({ searchIds: ["v1"], nextPageToken: null, videos: [{ id: "v1", title: "The Vera Project" }] });
+
+    await runDiscovery(env);
+
+    const row = await sourceRow(source!.id);
+    expect(row.page_token).toBeNull();
+    expect(row.backfilled_at).toBeTruthy();
+  });
+
+  it("only fetches page 1 of a backfilled source, and never stores a token for it", async () => {
+    const source = await seedSearchSource();
+    await env.DB.prepare("UPDATE sources SET backfilled_at = '2026-07-01T00:00:00.000Z' WHERE id = ?").bind(source!.id).run();
+    // Page 1 has more pages after it; a backfilled source ignores them.
+    stubYouTube({ searchIds: ["v1"], nextPageToken: "PAGE2", videos: [{ id: "v1", title: "The Vera Project" }] });
+
+    await runDiscovery(env);
+
+    expect(requests[0]!.searchParams.has("pageToken")).toBe(false);
+    // The first backfill time is kept, not overwritten.
+    expect(await sourceRow(source!.id)).toEqual({ page_token: null, backfilled_at: "2026-07-01T00:00:00.000Z" });
   });
 });
 
@@ -743,6 +789,78 @@ describe("runDiscovery — source failures", () => {
     const [input, init] = fetchMock.mock.calls[0]!;
     expect(new URL(String(input)).searchParams.has("key")).toBe(false);
     expect(new Headers(init?.headers).get("X-Goog-Api-Key")).toBe(env.YOUTUBE_API_KEY);
+  });
+});
+
+describe("runRefresh — removed videos", () => {
+  async function seed(id: string, status: string, checkedAt: string | null) {
+    await env.DB.prepare(
+      `INSERT INTO videos (video_id, title, channel_id, published_at, status, first_seen, last_seen, updated_at, checked_at)
+       VALUES (?, 'The Vera Project set', 'UCvera', '2026-01-01T00:00:00Z', ?,
+         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?)`
+    )
+      .bind(id, status, checkedAt)
+      .run();
+  }
+
+  async function row(id: string) {
+    return env.DB.prepare("SELECT status, updated_at, checked_at FROM videos WHERE video_id = ?").bind(id).first<any>();
+  }
+
+  it("re-checks removed videos in the same call, at no extra quota", async () => {
+    await seed("active1", "active", null);
+    await seed("removed1", "removed", "2026-02-01T00:00:00.000Z");
+    stubYouTube({ videos: [{ id: "active1", title: "The Vera Project set" }] });
+
+    const result = await runRefresh(env);
+
+    expect(result.apiUnits).toBe(1);
+    expect(calls).toEqual(["/youtube/v3/videos"]);
+    expect(requests[0]!.searchParams.get("id")!.split(",").sort()).toEqual(["active1", "removed1"]);
+    expect(result.fetched).toBe(2);
+    // Still gone, but not newly removed.
+    expect(result.removed).toBe(0);
+  });
+
+  it("restores a removed video that is playable again", async () => {
+    await seed("back", "removed", "2026-02-01T00:00:00.000Z");
+    stubYouTube({ videos: [{ id: "back", title: "Band live at The Vera Project" }] });
+
+    await runRefresh(env);
+
+    const r = await row("back");
+    expect(r.status).toBe("active");
+    // Clients must receive it again.
+    expect(r.updated_at > "2026-01-01T00:00:00.000Z").toBe(true);
+  });
+
+  it("only moves checked_at for a removed video that is still unplayable", async () => {
+    await seed("still-gone", "removed", "2026-02-01T00:00:00.000Z");
+    await seed("still-private", "removed", "2026-02-01T00:00:00.000Z");
+    stubYouTube({ videos: [{ id: "still-private", title: "The Vera Project set", privacyStatus: "private" }] });
+
+    await runRefresh(env);
+
+    for (const id of ["still-gone", "still-private"]) {
+      const r = await row(id);
+      expect(r.status).toBe("removed");
+      expect(r.updated_at).toBe("2026-01-01T00:00:00.000Z");
+      expect(r.checked_at > "2026-02-01T00:00:00.000Z").toBe(true);
+    }
+  });
+
+  it("re-checks the stalest removed videos first, a few per run", async () => {
+    for (let i = 0; i < 12; i++) {
+      await seed(`r${String(i).padStart(2, "0")}`, "removed", `2026-02-${String(i + 1).padStart(2, "0")}T00:00:00.000Z`);
+    }
+    stubYouTube({ videos: [] });
+
+    await runRefresh(env);
+
+    const ids = requests[0]!.searchParams.get("id")!.split(",");
+    expect(ids).toHaveLength(10);
+    expect(ids).not.toContain("r10");
+    expect(ids).not.toContain("r11");
   });
 });
 

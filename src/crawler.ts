@@ -38,6 +38,17 @@ import type { CrawlKind, SourceRow, VideoStatus } from "./types";
  */
 const MAX_SOURCES_PER_RUN = 4;
 
+/**
+ * Removed videos re-checked per refresh run, in the videos.list call refresh
+ * already makes (billed per call, not per id, so they cost no quota). With
+ * REFRESH_BATCH_SIZE=30 there is room for them under the 50-id cap; 10 a run
+ * is 240 a day, which covers today's ~190 removed videos daily.
+ */
+const REMOVED_RECHECKS_PER_RUN = 10;
+
+/** videos.list accepts at most this many ids per call. */
+const MAX_IDS_PER_CALL = 50;
+
 /** crawl_log / endpoint_stats rows older than this are pruned by the refresh job. */
 const HISTORY_KEEP_DAYS = 365;
 
@@ -126,20 +137,28 @@ async function crawlOneSource(
   let quotaExceeded = false;
   let channelIds: string[] = [];
 
+  // A source walks its whole backlog once, page by page. After that
+  // (backfilled_at is set) every visit fetches page 1 only: uploads
+  // playlists and order=date searches list the newest videos first, so that
+  // is where anything new appears, and walking the old pages again would only
+  // re-fetch videos already stored.
+  const headOnly = source.backfilled_at !== null;
+  const resumeToken = headOnly ? null : source.page_token;
+
   try {
     // Quota is billed per request, so charge before awaiting: a call that
     // fails still spent its units and the log must show that.
     let page: Page;
     if (source.kind === "search") {
       result.apiUnits += QUOTA_COST.search;
-      page = await searchPage(source.value, source.page_token, discoveryPageSize, env.YOUTUBE_API_KEY);
+      page = await searchPage(source.value, resumeToken, discoveryPageSize, env.YOUTUBE_API_KEY);
     } else {
       const playlistId = uploadsPlaylistId(source.value);
       if (!playlistId) {
         throw new SourceConfigError(`channel_uploads source ${source.id} has a non-UC channel id: ${source.value}`);
       }
       result.apiUnits += QUOTA_COST.playlistItems;
-      page = await playlistPage(playlistId, source.page_token, discoveryPageSize, env.YOUTUBE_API_KEY);
+      page = await playlistPage(playlistId, resumeToken, discoveryPageSize, env.YOUTUBE_API_KEY);
     }
 
     result.fetched = page.videoIds.length;
@@ -157,9 +176,10 @@ async function crawlOneSource(
       channelIds = stored.channelIds;
     }
 
-    // A null nextPageToken means we reached the end; storing null restarts this
-    // source from page 1 next rotation, which is how new uploads get picked up.
-    await db.advanceSource(env.DB, source.id, page.nextPageToken, at);
+    // A null nextPageToken means the backlog walk reached the end, which
+    // marks the source backfilled (see advanceSource); a head-only source
+    // always stores null.
+    await db.advanceSource(env.DB, source.id, headOnly ? null : page.nextPageToken, at);
   } catch (error) {
     result.error = errorMessage(error);
     console.error("discovery failed", { sourceId: source.id, error: result.error });
@@ -171,8 +191,8 @@ async function crawlOneSource(
     // resumed page means the token itself is bad (expired; invalidPageToken).
     // Retrying it would fail the same way forever, at 100 units a time for a
     // search, so start the source over from page 1.
-    const badToken = youtube?.status === 400 && source.page_token !== null;
-    const resumeFrom = badToken ? null : source.page_token;
+    const badToken = youtube?.status === 400 && resumeToken !== null;
+    const resumeFrom = badToken ? null : resumeToken;
 
     // Only failures that say something about *this source* count toward
     // disabling it: a 4xx (playlist gone, bad query) or a source that can
@@ -211,9 +231,9 @@ async function crawlOneSource(
  * After each search crawl, channels that have accumulated enough accepted
  * videos are auto-promoted into cheap channel_uploads sources, so a channel
  * found via search gets its whole backlog mined at 1 unit/page instead of
- * waiting to resurface in more 100-unit searches. Exhausted ("dry") channels
- * stay in the rotation: their page token resets to page 1 (see
- * crawlOneSource), so each later visit is a ~2-unit check for new uploads.
+ * waiting to resurface in more 100-unit searches. Once a source's backlog is
+ * mined it stays in the rotation head-only: each later visit fetches just
+ * page 1 (see crawlOneSource), a ~2-unit check for new uploads.
  */
 export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
   const { discoveryPageSize, discoveryQuotaTarget, searchIntervalMinutes, autoPromoteMinActive } = config(env);
@@ -288,6 +308,11 @@ export async function runDiscovery(env: Env): Promise<db.CrawlResult> {
  * restriction, or a US region block — so every returned video is also checked
  * with isPlayable before it is allowed to stay (or become) active.
  *
+ * The same call also re-checks a few removed videos (REMOVED_RECHECKS_PER_RUN),
+ * so one that becomes playable again goes back through the filter and
+ * returns to the catalog. Discovery no longer re-walks old pages, so this is
+ * the only way an old removed video comes back.
+ *
  * Also prunes old crawl_log / endpoint_stats rows; the refresh run is the
  * cheap one, so it carries the housekeeping.
  */
@@ -299,7 +324,13 @@ export async function runRefresh(env: Env): Promise<db.CrawlResult> {
   const result: db.CrawlResult = { apiUnits: 0, fetched: 0, kept: 0, rejected: 0, added: 0 };
 
   try {
-    const ids = await db.stalestVideoIds(env.DB, refreshBatchSize);
+    const activeIds = await db.stalestVideoIds(env.DB, refreshBatchSize);
+    const removedIds = await db.stalestRemovedIds(
+      env.DB,
+      Math.min(REMOVED_RECHECKS_PER_RUN, MAX_IDS_PER_CALL - activeIds.length)
+    );
+    const ids = [...activeIds, ...removedIds];
+
     if (ids.length > 0) {
       result.apiUnits += QUOTA_COST.videos;
       const videos = await fetchVideoDetails(ids, env.YOUTUBE_API_KEY);
@@ -307,17 +338,24 @@ export async function runRefresh(env: Env): Promise<db.CrawlResult> {
       // missing, so count those too.
       result.fetched = ids.length;
 
-      const returned = new Set(videos.map((v) => v.videoId));
-      const missing = ids.filter((id) => !returned.has(id));
-      const unplayable = videos.filter((v) => !isPlayable(v)).map((v) => v.videoId);
-      const gone = [...missing, ...unplayable];
+      // Missing from the response, or returned but unplayable: either way
+      // the app can't play it.
+      const playable = videos.filter((v) => isPlayable(v));
+      const playableIds = new Set(playable.map((v) => v.videoId));
+
+      const gone = activeIds.filter((id) => !playableIds.has(id));
       if (gone.length > 0) await db.markRemoved(env.DB, gone, at);
       result.removed = gone.length;
 
-      const playable = videos.filter((v) => isPlayable(v));
+      const stillGone = removedIds.filter((id) => !playableIds.has(id));
+      if (stillGone.length > 0) await db.markRemovedChecked(env.DB, stillGone, at);
+      const restored = removedIds.length - stillGone.length;
+      if (restored > 0) console.log(`refresh: ${restored} removed video(s) are playable again; re-scoring them`);
+
       if (playable.length > 0) {
         // Refresh's whole job is checking these, so checked_at must move
-        // even when nothing else changed.
+        // even when nothing else changed. A restored removed video goes
+        // through the filter like any other: active or rejected.
         const counts = await scoreAndStore(env, playable, at, { markChecked: true });
         result.kept = counts.kept;
         result.rejected = counts.rejected;

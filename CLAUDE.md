@@ -128,8 +128,22 @@ curl "http://localhost:8787/stats?key=$STATUS_PAGE_KEY"                   # insp
   `REFRESH_BATCH_SIZE=30` that's 24 × 30 = 720 checks/day for +24 quota
   units/day. Raising the batch size or adding a separate cron for this needs
   the same daily-checks-vs-catalog-size math re-done.
-- **`refresh` only re-scores `status='active'` rows** (`stalestVideoIds`
-  filters on it). A filter change that should *rescue* previously-rejected
+- **Sources are walked once, then crawled head-only.** A source pages through
+  its backlog until `nextPageToken` runs out, which stamps
+  `sources.backfilled_at`; after that, discovery fetches page 1 only. The old
+  behavior restarted the walk forever, so a channel with N pages saw its new
+  uploads only every N visits (weeks, at ~250 channels) and re-fetched old
+  videos for nothing. Clearing `backfilled_at` (and `page_token`) makes a
+  source walk its backlog again, e.g. after a filter change that should
+  re-score old uploads.
+- **Removed videos are re-checked too, a few per refresh run**
+  (`REMOVED_RECHECKS_PER_RUN`, in the same `videos.list` call, so no extra
+  quota). Re-walking old pages used to be the only way a removed video came
+  back; head-only crawling ended that. Still-unplayable ones only move
+  `checked_at` (no `updated_at` bump, so clients download nothing); one
+  that plays again goes through the filter like any refreshed video.
+- **`refresh` only re-scores `status='active'` rows**, plus the few removed
+  ones above (`stalestVideoIds` filters on active). A filter change that should *rescue* previously-rejected
   videos won't reach them on its own — check for stuck `rejected` rows
   matching the new rule and flip them by hand (or via `overrides`) after any
   change that loosens the filter.
