@@ -67,7 +67,7 @@ You should see the four seeded search queries.
 
 ```bash
 npx wrangler secret put YOUTUBE_API_KEY      # paste the key when prompted
-npx wrangler secret put STATUS_PAGE_KEY      # any random string — gates GET /status
+npx wrangler secret put STATUS_PAGE_KEY      # any random string — gates GET /status and GET /stats
 ```
 
 Secrets live only in Cloudflare. `wrangler deploy` does **not** touch or clear
@@ -107,7 +107,7 @@ trigger endpoint only exists in `wrangler dev`. The trick is to run dev against
 npx wrangler dev --remote          # runs on Cloudflare's edge, using the real D1 + secret
 # in another shell:
 curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+*+*+*+*"    # discovery; must match a cron in wrangler.jsonc exactly
-curl "http://localhost:8787/stats"
+curl "http://localhost:8787/stats?key=<STATUS_PAGE_KEY>"
 ```
 
 `--remote` means this writes to the production database. Check `/stats`:
@@ -308,6 +308,6 @@ it.
 
 | What | How |
 |---|---|
-| Is the crawler healthy? | `GET /stats` — recent crawls, `api_units`, `error` — or `GET /status?key=...` for the human-readable version |
+| Is the crawler healthy? | `GET /stats?key=...` — recent crawls, `api_units`, `error` — or `GET /status?key=...` for the human-readable version |
 | Is the filter drifting? | `SELECT title, score, status FROM videos ORDER BY updated_at DESC` |
 | Worker errors | `npx wrangler tail`, or the Workers → Logs dashboard (observability is enabled in `wrangler.jsonc`) |
