@@ -84,6 +84,35 @@ describe("GET /catalog", () => {
     expect(second.status).toBe(304);
   });
 
+  it("matches an ETag inside an If-None-Match list, and *", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00.000Z");
+    const etag = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag")!;
+
+    for (const header of [`W/"something-else", ${etag}`, etag.replace(/^W\//, ""), "*"]) {
+      const res = await SELF.fetch("https://backend.test/catalog", { headers: { "If-None-Match": header } });
+      expect(res.status, header).toBe(304);
+    }
+    const miss = await SELF.fetch("https://backend.test/catalog", { headers: { "If-None-Match": 'W/"stale-full"' } });
+    expect(miss.status).toBe(200);
+  });
+
+  it("answers HEAD with headers only, without building the catalog", async () => {
+    // A version no snapshot test uses, so a stored snapshot can't answer instead.
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00.123Z");
+    const get = await SELF.fetch("https://backend.test/catalog");
+
+    // If HEAD still ran the full path, this would be a D1 error, not a 200.
+    await env.DB.prepare("ALTER TABLE videos RENAME COLUMN tags TO tags_hidden").run();
+    try {
+      const head = await SELF.fetch("https://backend.test/catalog", { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(head.headers.get("ETag")).toBe(get.headers.get("ETag"));
+      expect(await head.text()).toBe("");
+    } finally {
+      await env.DB.prepare("ALTER TABLE videos RENAME COLUMN tags_hidden TO tags").run();
+    }
+  });
+
   it("changes the ETag once the catalog changes", async () => {
     await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
     const before = (await SELF.fetch("https://backend.test/catalog")).headers.get("ETag");
@@ -215,6 +244,27 @@ describe("GET /catalog?since= (delta sync)", () => {
     expect(body.count).toBe(0);
   });
 
+  it("doesn't skip rows within the second a whole-second cursor names", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-05T02:00:00.500Z");
+
+    // "…:00Z" sorts after "…:00.500Z" as text; normalized it doesn't.
+    const body = (await SELF.fetch("https://backend.test/catalog?since=2026-07-05T02:00:00Z").then((r) =>
+      r.json()
+    )) as CatalogResponse;
+
+    expect(body.videos.map((v) => v.videoId)).toEqual(["a"]);
+  });
+
+  it("uses a cursor in the stored form verbatim", async () => {
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-05T02:00:00.500Z");
+
+    const at = await SELF.fetch("https://backend.test/catalog?since=2026-07-05T02:00:00.500Z").then((r) => r.json());
+    const before = await SELF.fetch("https://backend.test/catalog?since=2026-07-05T02:00:00.499Z").then((r) => r.json());
+
+    expect((at as CatalogResponse).count).toBe(0);
+    expect((before as CatalogResponse).count).toBe(1);
+  });
+
   it("reports hasMore=false when the delta fits in one page", async () => {
     await db.upsertVideos(env.DB, [video("a")], "2026-07-05T00:00:00Z");
     const body = (await SELF.fetch("https://backend.test/catalog?since=2026-07-03T00:00:00Z").then((r) =>
@@ -224,7 +274,8 @@ describe("GET /catalog?since= (delta sync)", () => {
   });
 
   it("hands back a cursor that yields an empty delta when nothing changed", async () => {
-    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00Z");
+    // Stored the way production stores it: always with milliseconds.
+    await db.upsertVideos(env.DB, [video("a")], "2026-07-01T00:00:00.000Z");
 
     const full = (await SELF.fetch("https://backend.test/catalog").then((r) => r.json())) as CatalogResponse;
     expect(full.cursor).toBeTruthy();

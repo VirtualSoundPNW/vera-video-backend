@@ -47,18 +47,35 @@ app.get("/health", (c) => c.json({ ok: true, service: "vera-video-backend" }));
 
 const CATALOG_CACHE_CONTROL = "public, max-age=300";
 
-/** A UTC ISO 8601 timestamp: the form every stored updated_at (and so every cursor) takes. */
-const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+/**
+ * The exact form of every stored updated_at, and so of every cursor we hand
+ * out: UTC with exactly three fractional digits (toISOString(), and
+ * strftime('%Y-%m-%dT%H:%M:%fZ') in migrations).
+ */
+const STORED_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 /**
- * updated_at is compared as text, which only works between UTC "…Z" strings.
- * A cursor we handed out is already in that form, and it is used verbatim:
- * reformatting it (e.g. adding ".000") would change how it sorts against the
- * stored values. Anything else Date.parse accepted (an offset like -08:00, a
- * bare date) is converted to UTC first; compared raw, it would sort wrongly.
+ * updated_at is compared as text, which is only correct between strings of
+ * exactly the stored form. A cursor already in that form is used verbatim.
+ * Anything else Date.parse accepted is converted to it first. Compared raw,
+ * an offset like -08:00 or a bare date sorts wrongly, and so does a UTC time
+ * without milliseconds: "…:00Z" sorts *after* "…:00.500Z" ("Z" > "."), so a
+ * delta from it would skip every row stamped within that second.
  */
 function toCursorForm(raw: string, parsedMs: number): string {
-  return UTC_TIMESTAMP.test(raw) ? raw : new Date(parsedMs).toISOString();
+  return STORED_TIMESTAMP.test(raw) ? raw : new Date(parsedMs).toISOString();
+}
+
+/**
+ * If-None-Match per RFC 9110: `*`, or a comma-separated list of entity tags
+ * compared weakly (a W/ prefix on either side is ignored). Our ETags never
+ * contain commas or quotes inside, so splitting on commas is safe.
+ */
+function ifNoneMatchHits(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  const opaque = (tag: string) => tag.trim().replace(/^W\//, "");
+  return header.split(",").some((tag) => opaque(tag) === opaque(etag));
 }
 
 /**
@@ -86,10 +103,21 @@ app.get("/catalog", async (c) => {
   const version = await db.catalogVersion(c.env.DB);
   const etagFor = (v: string | null) => `W/"${v ?? "empty"}-${since ?? "full"}"`;
 
-  if (c.req.header("If-None-Match") === etagFor(version)) {
+  if (ifNoneMatchHits(c.req.header("If-None-Match"), etagFor(version))) {
     return new Response(null, {
       status: 304,
       headers: { ETag: etagFor(version), "Cache-Control": CATALOG_CACHE_CONTROL },
+    });
+  }
+
+  // Hono answers HEAD by running this GET handler and dropping the body, so
+  // without this a HEAD would build a whole catalog just to discard it. The
+  // headers are all a HEAD needs, and they are already known.
+  if (c.req.method === "HEAD") {
+    return c.body(null, 200, {
+      "Content-Type": "application/json",
+      ETag: etagFor(version),
+      "Cache-Control": CATALOG_CACHE_CONTROL,
     });
   }
 
