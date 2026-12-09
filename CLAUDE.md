@@ -106,6 +106,10 @@ curl "http://localhost:8787/stats?key=$STATUS_PAGE_KEY"                   # insp
     adding any index on `videos`.
   - Check `npx wrangler d1 insights vera-video --sort-by reads` (or
     `writes`) after any query change.
+  - `test/query-plans.test.ts` runs `EXPLAIN QUERY PLAN` on every hot-path
+    query the real `db.ts` functions send, and fails on a full scan, a
+    MULTI-INDEX OR, or a sort an index should have done. Add a case there
+    for any new query that runs per request or per cron run.
   - Pagination is already keyset (an `updated_at` cursor, see `catalogSince`).
     Don't introduce `OFFSET`: it reads every skipped row.
 - **Videos are never hard-deleted**; a vanished video becomes `status='removed'`
