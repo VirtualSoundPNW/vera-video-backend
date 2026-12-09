@@ -28,10 +28,10 @@ import type { CrawlKind, SourceRow, VideoStatus } from "./types";
 /**
  * Hard ceiling on sources processed per discovery invocation, independent of
  * DISCOVERY_QUOTA_TARGET. Protects the Workers free-tier subrequest budget
- * (50/invocation). One source with results makes ~11 calls: 2 to YouTube
- * (page + videos.list) and ~9 to D1 (pick, start, 3 lookups, 2 write batches,
- * advance, finish). 4 sources plus auto-promotion come to ~46, so if D1 calls
- * count toward that 50 the margin is thin. Cloudflare's limits page gives
+ * (50/invocation). One source with results makes ~8 calls: 2 to YouTube
+ * (page + videos.list) and ~6 to D1 (pick, start, one lookup batch, one
+ * write batch, advance, finish). 4 sources plus auto-promotion come to ~33,
+ * so even if D1 calls count toward that 50 there is room. Cloudflare's limits page gives
  * calls to its own services a separate, higher cap; if that applies here,
  * only the ~8 YouTube calls count and this cap is conservative. Re-check that
  * before raising it.
@@ -55,22 +55,28 @@ const HISTORY_KEEP_DAYS = 365;
 /** A source whose configuration can never work (e.g. a channel id with no uploads playlist). */
 class SourceConfigError extends Error {}
 
-/** Score a hydrated batch and write it, returning counts for the crawl log. */
+/**
+ * Score a hydrated batch and write it, returning counts for the crawl log.
+ * One D1 round trip to read what scoring needs, one to write the result.
+ *
+ * `job` decides what is worth doing. Discovery meets new videos and new
+ * channels, so it counts the new ones and records the channels. Refresh only
+ * re-checks videos already stored, whose channels were recorded when they
+ * were discovered, so it skips both; it must always advance checked_at
+ * instead (see upsertVideos).
+ */
 async function scoreAndStore(
   env: Env,
   videos: VideoDetails[],
   at: string,
-  { markChecked }: { markChecked: boolean }
+  job: CrawlKind
 ): Promise<{ kept: number; rejected: number; added: number; removed: number; channelIds: string[] }> {
   const { relevanceThreshold } = config(env);
+  const discovery = job === "discovery";
   const videoIds = videos.map((v) => v.videoId);
   const channelIds = [...new Set(videos.map((v) => v.channelId))].filter(Boolean);
 
-  const [known, policies, overrides] = await Promise.all([
-    db.knownVideoIds(env.DB, videoIds),
-    db.channelPolicies(env.DB, channelIds),
-    db.overridesFor(env.DB, videoIds),
-  ]);
+  const { known, policies, overrides } = await db.scoringContext(env.DB, videoIds, channelIds, { known: discovery });
 
   let kept = 0;
   let rejected = 0;
@@ -102,16 +108,13 @@ async function scoreAndStore(
     return { ...video, score: decision.score, status };
   });
 
-  // Record channels first so a later operator review can promote them; then the
-  // videos themselves.
-  await db.recordChannels(
-    env.DB,
-    videos.filter((v) => v.channelId).map((v) => ({ channelId: v.channelId, title: v.channelTitle })),
-    at
-  );
-  await db.upsertVideos(env.DB, rows, at, { markChecked });
+  // Channels are recorded so an operator can review and promote them.
+  const channels = discovery
+    ? videos.filter((v) => v.channelId).map((v) => ({ channelId: v.channelId, title: v.channelTitle }))
+    : [];
+  await db.storeScored(env.DB, channels, rows, at, { markChecked: !discovery });
 
-  const added = videoIds.filter((id) => !known.has(id)).length;
+  const added = discovery ? videoIds.filter((id) => !known.has(id)).length : 0;
   return { kept, rejected, added, removed, channelIds };
 }
 
@@ -168,7 +171,7 @@ async function crawlOneSource(
       const videos = await fetchVideoDetails(page.videoIds, env.YOUTUBE_API_KEY);
       // Most of what discovery fetches is already stored unchanged; those
       // rows are skipped rather than rewritten (see upsertVideos).
-      const stored = await scoreAndStore(env, videos, at, { markChecked: false });
+      const stored = await scoreAndStore(env, videos, at, "discovery");
       result.kept = stored.kept;
       result.rejected = stored.rejected;
       result.added = stored.added;
@@ -356,7 +359,7 @@ export async function runRefresh(env: Env): Promise<db.CrawlResult> {
         // Refresh's whole job is checking these, so checked_at must move
         // even when nothing else changed. A restored removed video goes
         // through the filter like any other: active or rejected.
-        const counts = await scoreAndStore(env, playable, at, { markChecked: true });
+        const counts = await scoreAndStore(env, playable, at, "refresh");
         result.kept = counts.kept;
         result.rejected = counts.rejected;
       }

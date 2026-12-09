@@ -37,6 +37,22 @@ export interface VideoRow {
   checked_at: string | null;
 }
 
+/** One crawl_log row: a single crawl run, for /stats and the status page's error list. */
+export interface CrawlLogRow {
+  id: number;
+  kind: CrawlKind;
+  source_id: number | null;
+  started_at: string;
+  finished_at: string | null;
+  api_units: number;
+  fetched: number;
+  kept: number;
+  rejected: number;
+  added: number;
+  removed: number;
+  error: string | null;
+}
+
 export interface SourceRow {
   id: number;
   kind: SourceKind;
