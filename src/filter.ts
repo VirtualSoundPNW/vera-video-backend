@@ -63,6 +63,12 @@ const WEAK_POSITIVE_SCORE = 2;
  * Supporting context. Only counted when one of the venue names appears at
  * all, so a generic Seattle show does not drift into the catalog. Capped so
  * that stacking weak signals cannot outweigh a decisive negative.
+ *
+ * "seattle center" also matches "seattle", so it counts twice, and that is
+ * deliberate: the Vera Project is *at* Seattle Center, so "Vera" plus
+ * "Seattle Center" is close to naming the venue. Checked against production
+ * on 2026-12-09: counting it once would reject 54 active videos, nearly all
+ * genuine Vera sets ("… at the Vera", the Veracity shows).
  */
 const CONTEXT_TERMS = [
   /\ball ages\b/,
@@ -83,7 +89,10 @@ const CONTEXT_CAP = 4;
 /**
  * Decisive disambiguations — each is strong enough on its own to sink a video
  * that would otherwise pass on the phrase match, because these collocations
- * essentially never co-occur with either venue.
+ * essentially never co-occur with either venue. "On its own" is a promise the
+ * weight has to keep: one hit must outweigh the strongest positive a
+ * candidate can score (name match plus capped context). test/filter.test.ts
+ * pins that.
  */
 const STRONG_NEGATIVE = [
   /\bvera rubin\b/,
@@ -114,8 +123,7 @@ const STRONG_NEGATIVE = [
   // vocabulary generally. Production had ~330 such videos active on
   // 2026-12-01, all let in by the bare phrase "black lodge".
   /\bblack ?lodge singers\b/,
-  /\bpow ?wows?\b/,
-  /\bpowwows?\b/,
+  /\bpow ?wows?\b/, // pow wow, powwow, powwows
   /\binter ?tribal\b/,
   /\bgrand entry\b/,
   /\bround dance\b/,
@@ -132,7 +140,15 @@ const STRONG_NEGATIVE = [
   /\banthrax\b/,
   /\boccult\b/,
 ];
-const STRONG_NEGATIVE_SCORE = -6;
+/**
+ * -7, not -6: STRONG_POSITIVE_SCORE + CONTEXT_CAP is 9, and 9 - 6 = 3 still
+ * met the default threshold, so a single disambiguation could not sink a name
+ * match with full context. For powwow it never showed: a duplicated pattern
+ * counted every powwow hit twice. Checked against production on
+ * 2026-12-09: no active video from a neutral channel matches any of these, so
+ * the change rejects nothing that is in the catalog today.
+ */
+const STRONG_NEGATIVE_SCORE = -7;
 
 /** Nothing about either venue — most likely an unrelated upload from an allowed-adjacent channel. */
 const NO_MENTION_SCORE = -10;
