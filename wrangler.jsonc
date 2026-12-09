@@ -15,6 +15,16 @@
 			"migrations_dir": "migrations"
 		}
 	],
+	"kv_namespaces": [
+		{
+			// Prebuilt full-catalog responses (src/snapshot.ts), keyed by
+			// catalog version and published by the cron jobs, so GET /catalog
+			// streams one value instead of reading ~5.6K D1 rows and spending
+			// ~45 ms of CPU serializing them on every full sync.
+			"binding": "CATALOG_SNAPSHOTS",
+			"id": "c95d949a9c9c4cc5852809977f9fec6e"
+		}
+	],
 	"triggers": {
 		// Two schedules, distinguished by controller.cron in src/index.ts:
 		//  - discovery runs hourly (cut from every 20 min — new videos are rare
